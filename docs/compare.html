@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>映字 · 界面对照</title>
+<style>
+*{box-sizing:border-box}
+body{font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif;color:#302d2b;background:#f5f4f2;margin:0}
+main{width:min(96vw,1440px);margin:16px auto}
+header,nav,footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header,footer{justify-content:space-between;margin:12px 0}
+h1{font-size:18px;margin:0}
+b{display:inline-block;margin-right:10px;background:#ff5522;color:#39170d;padding:4px 10px;border-radius:7px}
+button{font:inherit;color:inherit;border:1px solid #e3ddd8;padding:6px 14px;background:white;border-radius:7px;cursor:pointer}
+[aria-pressed=true]{background:#ffe8dc;border-color:#ffb493;color:#a33713;font-weight:600}
+figure{position:relative;margin:0;background:white;border:1px solid #e2dbd6;overflow:hidden;--cut:50%}
+img{width:100%;display:block}
+#old{position:absolute;inset:0;clip-path:inset(0 calc(100% - var(--cut)) 0 0)}
+input{position:absolute;inset:0;width:100%;height:100%;margin:0;cursor:ew-resize;opacity:0}
+figure:focus-within{outline:2px solid #ff5522}
+i{position:absolute;left:var(--cut);top:0;bottom:0;background:#ff5522;width:2px;pointer-events:none}
+i:before{content:"↔";font:700 19px system-ui;position:absolute;top:50%;transform:translate(-50%,-50%);padding:6px 9px;background:#ff5522;border-radius:20px;color:white;box-shadow:0 1px 6px #59331c33}
+span{color:#776d65;font-size:13px}
+</style>
+<main>
+<header><h1><b>字</b>映字 · 界面对照</h1>
+<nav aria-label="选择页面">
+<button data-pair="projects rust-projects">工程库</button>
+<button data-pair="screenshot rust-workbench" aria-pressed="true">检查字幕</button>
+<button data-pair="export rust-export">保存成品</button>
+</nav>
+<nav aria-label="切换显示">
+<button data-cut="100">旧版</button><button data-cut="50" aria-pressed="true">左右对照</button><button data-cut="0">Rust 版</button>
+</nav></header>
+<figure>
+<img id="new" src="rust-workbench.png" alt="Rust 版界面">
+<img id="old" src="screenshot.png" alt="旧版界面">
+<i></i>
+<input type="range" min="0" max="100" step="0.1" value="50" aria-label="左侧旧版所占宽度">
+</figure>
+<footer><strong>旧版 · PySide6</strong><span>拖动橙色分隔线，或按方向键调整</span><strong>Rust 版 · egui</strong></footer>
+</main>
+<script>
+const slider=document.querySelector('input');
+function update(){
+ document.querySelector('figure').style.setProperty('--cut',slider.value+'%');
+ document.querySelectorAll('[data-cut]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.cut===slider.value));
+}
+slider.oninput=update;
+document.querySelectorAll('[data-cut]').forEach(b=>b.onclick=()=>{slider.value=b.dataset.cut;update()});
+document.querySelectorAll('[data-pair]').forEach(b=>b.onclick=()=>{
+ const [oldFile,newFile]=b.dataset.pair.split(' ');
+ document.getElementById('old').src=oldFile+'.png';
+ document.getElementById('new').src=newFile+'.png';
+ document.querySelectorAll('[data-pair]').forEach(p=>p.setAttribute('aria-pressed',p===b));
+});
+</script>
+</html>

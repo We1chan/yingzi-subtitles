@@ -16,3 +16,8 @@ tests/fixtures/
 *.log
 *.part
 cleanup-selected-components.ps1
+
+/target/
+/dist/
+/runtime-native/
+/yingzi.exe

@@ -1,5 +1,7 @@
 # 映字 · 本地双语字幕工作台
 
+**Rust 桌面版** 可通过 `yingzi.exe` 或 `启动映字.vbs` 打开。参见 [安装与使用](RUST.md)、[新旧界面对照](docs/compare.html)、[工程库](docs/rust-projects.png) 和 [校对工作台](docs/rust-workbench.png)。下方保留旧版安装与使用说明。
+
 Windows 桌面应用：选择视频，使用固定的 Qwen3-ASR-1.7B 在本机识别中文／日语／英语、对齐时间轴，将日语或英语翻译为简体中文，并预览、编辑、导出字幕。对齐和本地翻译模型可手动选择，也可接入 OpenAI 兼容的在线翻译 API。
 
 ![映字工程库](docs/projects.png)

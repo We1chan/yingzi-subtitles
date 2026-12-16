@@ -1,0 +1,401 @@
+use crate::doc::*;
+use anyhow::{ensure, Context, Result};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{collections::HashMap, sync::LazyLock};
+use unicode_normalization::UnicodeNormalization;
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Record {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    pub language: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Word {
+    pub text: String,
+    pub start_time: f64,
+    pub end_time: f64,
+}
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    pub version: u32,
+    pub fingerprint: Value,
+    pub duration: f64,
+    pub audio_size: u64,
+    pub spans: Vec<(f64, f64)>,
+    pub records: Vec<Option<Record>>,
+    pub alignments: Vec<Option<Vec<Word>>>,
+    pub recognition_complete: bool,
+    pub aligned_complete: bool,
+}
+pub fn guess(s: &str) -> &'static str {
+    if s.chars().any(|c| ('ぁ'..='ヿ').contains(&c)) {
+        "Japanese"
+    } else if s.chars().any(|c| ('一'..='鿿').contains(&c)) {
+        "Chinese"
+    } else {
+        "English"
+    }
+}
+fn normalized(s: &str) -> (Vec<char>, Vec<usize>) {
+    let mut chars = Vec::new();
+    let mut ends = Vec::new();
+    for (offset, c) in s.char_indices() {
+        for v in std::iter::once(c)
+            .nfkc()
+            .filter(|x| x.is_alphanumeric() || *x == '\'')
+            .flat_map(char::to_lowercase)
+        {
+            chars.push(v);
+            ends.push(offset + c.len_utf8());
+        }
+    }
+    (chars, ends)
+}
+fn ending(s: &str, english: bool) -> bool {
+    let s = s.trim_end().trim_end_matches([
+        '"', '\'', '”', '’', '）', ')', ']', '」', '』', '】', '》', '〉',
+    ]);
+    if s.ends_with(['。', '！', '？', '!', '?']) {
+        return true;
+    }
+    if !english || !s.ends_with('.') {
+        return false;
+    }
+    let word = s
+        .split_whitespace()
+        .next_back()
+        .unwrap_or("")
+        .to_lowercase();
+    ![
+        "mr.", "mrs.", "ms.", "dr.", "prof.", "jr.", "sr.", "st.", "etc.", "e.g.", "i.e.", "vs.",
+    ]
+    .contains(&word.as_str())
+        && !word
+            .trim_end_matches('.')
+            .split('.')
+            .all(|x| x.len() == 1 && x.chars().all(|c| c.is_ascii_alphabetic()))
+}
+static PROTECTED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\d+(?:[.,．:/_-]\d+)*\s*(?:万元|亿元|小时|分钟|公里|千米|公斤|千克|毫升|个月|元|年|月|日|号|点|分|秒|米|℃|度|岁|个|次|天|周|%|％)|[A-Za-z0-9Ａ-Ｚａ-ｚ０-９]+(?:[.'’:/_%％-][A-Za-z0-9Ａ-Ｚａ-ｚ０-９]+)*|但是|不过|然后|所以|因此|而且|如果|因为|虽然|尽管|否则|接下来|与此同时|也就是说|しかし|そして|だから|それでも|それから|けれども|けれど|だけど|つまり|ところが|そのため").unwrap()
+});
+fn breaks(text: &str, words: &[(usize, f64, f64)], lang: &str, fixed: Option<usize>) -> Vec<usize> {
+    let en = lang == "English";
+    let n = words.len();
+    let at = |i: usize| if i == 0 { 0 } else { words[i - 1].0 };
+    let length = |a, b| {
+        let s = text[at(a)..at(b)].trim();
+        if en || fixed.is_some() {
+            s.chars().count() as f64
+        } else {
+            UnicodeWidthStr::width(s) as f64 / 2.
+        }
+    };
+    let limit = fixed
+        .map(|x| x as f64)
+        .unwrap_or(if en { 112. } else { 44. });
+    let target = if en { 72. } else { 28. };
+    let mut blocked = vec![false; n + 1];
+    for m in PROTECTED.find_iter(text) {
+        let a = words.partition_point(|w| w.0 <= m.start());
+        let b = words.partition_point(|w| w.0 < m.end());
+        for j in a..b {
+            blocked[j + 1] = true;
+        }
+    }
+    let mut result = vec![];
+    let mut first = 0;
+    let mut penalties = vec![0.; n + 1];
+    for i in 1..=n {
+        let l = text[..at(i)].trim_end();
+        let r = text[at(i)..].trim_start();
+        let token = text[at(i - 1)..at(i)].trim().to_lowercase();
+        let gap = if i < n {
+            words[i].1 - words[i - 1].2
+        } else {
+            0.
+        };
+        let end = ending(l, en);
+        let comma = l.ends_with(['、', '，', ',', ';', '；', ':', '：']);
+        let dep=match lang{
+            "English"=>"a an the this that these those my your his her its our their to of in on at by for from with into over under not very more most and or if because although would could should must can will shall is are was were be been being have has had do does did each every any some all both either neither many much few several multiple i you he she it we they mr. dr. prof.".split_whitespace().any(|s|s==token),
+            "Chinese"=>l.ends_with(|c:char|"的地得把被将在向对从为给让不很更最这那每".contains(c)),
+            _=>r.starts_with(|c:char|"はがをにへともでのねよ".contains(c))||["ます","でした","です","ない","から","まで","ません","って"].iter().any(|s|r.starts_with(s))
+        };
+        let clause = comma
+            || [
+                "but ",
+                "because ",
+                "although ",
+                "however ",
+                "therefore ",
+                "so ",
+                "while ",
+                "unless ",
+                "then ",
+                "and ",
+                "但是",
+                "不过",
+                "然后",
+                "所以",
+                "如果",
+                "因为",
+                "しかし",
+                "そして",
+                "だから",
+                "けれど",
+            ]
+            .iter()
+            .any(|s| r.starts_with(s));
+        penalties[i] = (if end {
+            0.
+        } else if comma {
+            1.5
+        } else if clause || gap >= 0.3 {
+            2.
+        } else if gap >= 0.15 {
+            4.
+        } else {
+            8.
+        }) + if dep && !comma { 14. } else { 0. };
+        if i < n
+            && gap < 2.
+            && (blocked[i] || (!end && (gap < if fixed.is_some() { 0.5 } else { 1. } || dep)))
+        {
+            continue;
+        }
+        let duration = words[i - 1].2 - words[first].1;
+        if length(first, i) <= limit && duration <= if end && fixed.is_none() { 8. } else { 6. } {
+            result.push(i);
+            first = i;
+            continue;
+        }
+        // Shortest path over valid word boundaries. A protected number may exceed the width.
+        let mut costs = vec![f64::INFINITY; i - first + 1];
+        costs[0] = 0.;
+        let mut prev = vec![0; i - first + 1];
+        let strong = penalties[first + 1..i].iter().any(|x| *x <= 2.);
+        let mut starts = vec![first];
+        for b in first + 1..=i {
+            if b < i && blocked[b] {
+                continue;
+            }
+            for (k, &a) in starts.iter().rev().enumerate() {
+                let t = (words[b - 1].2 - words[a].1).max(0.001);
+                let len = length(a, b);
+                if k > 0 && (t > 6. || len > limit) {
+                    break;
+                }
+                let mut cost = costs[a - first]
+                    + 3.
+                    + 2. * (len / target).powi(2)
+                    + 12. * (1. - t).max(0.).powi(2)
+                    + 0.6 * ((if en { 12. } else { 5. }) - len).max(0.)
+                    + (t - 5.).max(0.).powi(2);
+                if b < i {
+                    cost += penalties[b] + if strong && penalties[b] > 2. { 8. } else { 0. };
+                }
+                if cost < costs[b - first] {
+                    costs[b - first] = cost;
+                    prev[b - first] = a;
+                }
+            }
+            starts.push(b);
+        }
+        let mut rev = vec![];
+        let mut stop = i;
+        while stop > first {
+            rev.push(stop);
+            stop = prev[stop - first];
+        }
+        result.extend(rev.into_iter().rev());
+        first = i;
+    }
+    result
+}
+fn flush(
+    out: &mut Vec<Cue>,
+    s: &str,
+    w: &[Word],
+    language: &str,
+    fixed: Option<usize>,
+) -> Result<()> {
+    if s.trim().is_empty() {
+        return Ok(());
+    }
+    let (chars, pos) = normalized(s);
+    let mut cursor = 0;
+    let mut b = Vec::new();
+    for word in w {
+        let token = normalized(&word.text).0;
+        if token.is_empty() {
+            continue;
+        }
+        let start = (cursor..=cursor + 4)
+            .find(|i| chars.get(*i..*i + token.len()) == Some(&token))
+            .context("对齐结果与文字不符，请检查片段")?;
+        cursor = start + token.len();
+        let mut offset = pos[cursor - 1];
+        for c in s[offset..].chars() {
+            if !normalized(&c.to_string()).0.is_empty() {
+                break;
+            }
+            offset += c.len_utf8();
+        }
+        b.push((offset, word.start_time, word.end_time));
+    }
+    ensure!(
+        !b.is_empty() && cursor == chars.len(),
+        "时间轴未覆盖完整原文"
+    );
+    let mut from = 0;
+    for to in breaks(s, &b, language, fixed) {
+        let line = s[if from == 0 { 0 } else { b[from - 1].0 }..b[to - 1].0].trim();
+        let t = b[from].1.max(0.);
+        let mut x = Cue::new(t, b[to - 1].2.max(t + 0.08), line, language);
+        if let Some(p) = out.last_mut() {
+            if x.start < p.end {
+                p.end = x.start.max(p.start + 0.001);
+                x.start = p.end;
+                x.end = x.end.max(x.start + 0.001);
+            }
+        }
+        out.push(x);
+        from = to;
+    }
+    Ok(())
+}
+pub fn segment(state: &State, options: &Value) -> Result<Vec<Cue>> {
+    let fixed = (text(options, "segmentation_mode") == "fixed")
+        .then(|| number(options, "max_chars", 30.) as usize);
+    let mut lang = "";
+    let mut end = 0.;
+    let mut out = Vec::new();
+    let mut s = String::new();
+    let mut w = vec![];
+    ensure!(
+        state.records.len() == state.alignments.len(),
+        "对齐缓存不完整"
+    );
+    for (r, a) in state.records.iter().zip(&state.alignments) {
+        let r = r.as_ref().context("仍有片段未识别")?;
+        if fixed.is_some()
+            || lang != r.language
+            || r.start - end >= 2.
+            || ending(&s, lang == "English")
+            || r.text.trim().is_empty()
+        {
+            flush(&mut out, &s, &w, lang, fixed)?;
+            s.clear();
+            w.clear();
+        }
+        if r.text.trim().is_empty() {
+            continue;
+        }
+        let a = a
+            .as_ref()
+            .filter(|v| !v.is_empty())
+            .context("片段缺少时间戳")?;
+        lang = &r.language;
+        end = r.end;
+        if !s.is_empty() && lang == "English" {
+            s.push(' ')
+        }
+        s.push_str(r.text.trim());
+        for t in a {
+            w.push(Word {
+                text: t.text.clone(),
+                start_time: r.start + t.start_time.clamp(0., (r.end - r.start - 0.08).max(0.)),
+                end_time: r.start + t.end_time.clamp(0., (r.end - r.start).max(0.)),
+            });
+        }
+    }
+    flush(&mut out, &s, &w, lang, fixed)?;
+    ensure!(!out.is_empty(), "未识别出有效文字");
+    validate(&out)?;
+    Ok(out)
+}
+pub fn preserve(old: &[Cue], mut new: Vec<Cue>) -> Result<Vec<Cue>> {
+    let canonical = |v: &[Cue]| {
+        v.iter()
+            .flat_map(|c| c.text.chars())
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+    };
+    ensure!(
+        canonical(old) == canonical(&new),
+        "原文已修改，不能直接用对齐缓存覆盖。请先另存副本。"
+    );
+    let mut offset = 0;
+    let map: HashMap<_, _> = old
+        .iter()
+        .map(|c| {
+            let start = offset;
+            offset += c.text.chars().filter(|c| !c.is_whitespace()).count();
+            ((start, offset), c)
+        })
+        .collect();
+    offset = 0;
+    for x in &mut new {
+        let start = offset;
+        offset += x.text.chars().filter(|c| !c.is_whitespace()).count();
+        if let Some(y) = map.get(&(start, offset)) {
+            if y.language == x.language {
+                *x = (*y).clone();
+            }
+        }
+    }
+    validate(&new).context("重新分段会覆盖手动调整的时间，请先在副本中调整时间轴")?;
+    Ok(new)
+}
+pub fn clipped(c: &[Cue], start: f64, end: f64) -> Vec<Cue> {
+    c.iter()
+        .filter(|x| ms(x.end) > ms(start) && ms(x.start) < ms(end))
+        .cloned()
+        .map(|mut x| {
+            x.start = sec(ms(x.start.max(start)) - ms(start));
+            x.end = sec(ms(x.end.min(end)) - ms(start));
+            x
+        })
+        .collect()
+}
+pub fn replacements(
+    c: &[Cue],
+    rows: &[usize],
+    pattern: &str,
+    to: &str,
+    regex: bool,
+    translation: bool,
+) -> Result<Vec<Cue>> {
+    ensure!(!pattern.is_empty(), "请输入查找内容");
+    let re = if regex {
+        Some(Regex::new(pattern)?)
+    } else {
+        None
+    };
+    let mut result = c.to_vec();
+    for &i in rows {
+        let x = &mut result[i];
+        let s = if translation { &x.translation } else { &x.text };
+        let value = match &re {
+            Some(r) => r.replace_all(s, to).into_owned(),
+            None => s.replace(pattern, to),
+        };
+        if *s != value {
+            if translation {
+                x.translation = value;
+                x.translation_error.clear();
+                x.reviewed = false;
+            } else {
+                x.set_source(value);
+            }
+        }
+    }
+    validate(&result)?;
+    Ok(result)
+}
