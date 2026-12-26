@@ -15,6 +15,7 @@ os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_T
                   TOKENIZERS_PARALLELISM="false", TORCH_HOME=str(ROOT / ".cache/torch"),
                   HF_HOME=str(ROOT / ".cache/huggingface"))
 os.environ.setdefault("OMP_NUM_THREADS", "4")
+CUDA_CAPTURE_LOCK = threading.Lock()
 
 
 def samples(path, a, b):
@@ -24,6 +25,16 @@ def samples(path, a, b):
             raise ValueError("推理音频格式无效")
         f.seek(round(a * 16000))
         return f.read(max(1, round(b * 16000) - f.tell()), dtype="float32"), 16000
+
+
+def graph_supported():
+    # The cache layout and generation defaults belong to these exact backends.
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        return (version("qwen-asr") == "0.0.6" and version("transformers") == "4.57.6"
+                and version("torch").split("+")[0] == "2.8.0")
+    except PackageNotFoundError:
+        return False
 
 
 def load(kind, device):
@@ -44,8 +55,15 @@ def load(kind, device):
     options = dict(device_map="cuda:0" if cuda else "cpu", dtype=torch.bfloat16 if cuda else torch.float32,
                    attn_implementation="sdpa", local_files_only=True)
     if kind == "asr":
-        return Qwen3ASRModel.from_pretrained(str(ROOT / "models/Qwen3-ASR-1.7B"), max_inference_batch_size=4,
-                                            max_new_tokens=512, **options)
+        asr = Qwen3ASRModel.from_pretrained(str(ROOT / "models/Qwen3-ASR-1.7B"),
+                                           max_inference_batch_size=4, max_new_tokens=512, **options)
+        if cuda and os.environ.get("YINGZI_CUDA_GRAPH", "1") != "0" and graph_supported():
+            if __package__:
+                from .cuda_decode import CudaDecoder
+            else:
+                from cuda_decode import CudaDecoder
+            asr.model = CudaDecoder(asr.model, CUDA_CAPTURE_LOCK, budget)
+        return asr
     if kind == "align":
         return Qwen3ForcedAligner.from_pretrained(str(ROOT / "models/Qwen3-ForcedAligner-0.6B"), **options)
     raise ValueError("未知推理请求")
@@ -150,6 +168,11 @@ class Session:
     def gpu(self, kind):
         return self.models.get(kind, (None,))[0] == "cuda"
 
+    def decoder(self):
+        if self.gpu("asr"):
+            return getattr(self.models["asr"][1], "model", None)
+        return None
+
     def evict(self, kind):
         if kind in self.models:
             gpu = self.gpu(kind)
@@ -159,6 +182,11 @@ class Session:
                 clear_gpu()
 
     def trim(self, keep=None):
+        # Drop replay buffers before evicting either set of model weights.
+        graphs = getattr(self.decoder(), "graphs", None)
+        if graphs and budget() < 1200:
+            graphs.clear()
+            self.stats["graphs_released"] = True
         # Insertion order is least recently used first. Never evict a running model.
         for k in list(self.models):
             if k != keep and self.gpu(k) and budget() < 1024:
@@ -224,6 +252,10 @@ class Session:
                     raise
             else:
                 self.stats.setdefault(kind, []).append(end - start)
+                if kind == "asr":
+                    status = getattr(self.decoder(), "status", None)
+                    if status is not None:
+                        self.stats.setdefault("decode", []).append(status)
                 data.extend(part)
                 start = end
                 continue
@@ -260,7 +292,7 @@ class Session:
         def align_previous():
             rows = req["previous"]
             wavs = read_batch(req["wav"], [(r["start"], r["end"]) for r in rows])
-            with torch.cuda.stream(self.stream):
+            with CUDA_CAPTURE_LOCK, torch.cuda.stream(self.stream):
                 try:
                     return self.infer("align", wavs, rows, req, speculative=True)
                 finally:

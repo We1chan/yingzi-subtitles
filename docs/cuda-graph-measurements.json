@@ -1,0 +1,156 @@
+{
+  "date": "2026-12-26",
+  "gpu": "GeForce RTX 4080 Laptop GPU (12 GB)",
+  "sample_interval_ms": 400,
+  "jobs": [
+    "short",
+    "repeat",
+    "mix",
+    "short",
+    "repeat",
+    "mix",
+    "media"
+  ],
+  "outputs": {
+    "short": {
+      "duration": 4.2039375,
+      "records": "6854cd65ce547c2e844e2b729150a63b3701611d4622c65ac62d3c09ec263de9",
+      "rows": 1,
+      "spans": 1,
+      "srt": "52414cd256deb89667e72472654d93e9f2edb97e43e61a2224d97cae548339df",
+      "words": "44a99988e0900bf4e3e4056763eb79a94e0c59b0a3eecb099be038efdc010e7e"
+    },
+    "repeat": {
+      "duration": 69.64725,
+      "records": "0a62a1a66488dc98fc2cf6444c5c03f8abf45b9ac9d694d2c0cc4cae828b69ae",
+      "rows": 12,
+      "spans": 12,
+      "srt": "3e0637d0f9ea44a521364a0061554ab3bcbe613cfc3a2ea99e99d28a66560328",
+      "words": "0c4e2997da133db3382231130589793c1178029dddfa17238f84a9e5b5a7e846"
+    },
+    "mix": {
+      "duration": 89.82075,
+      "records": "ffce15e7695dc82fcb979001b93923f2b72a7a87bc5eb15623fc6e5d77a6569c",
+      "rows": 24,
+      "spans": 8,
+      "srt": "1ad614b416122e030b7e1fe79e616cb9ba209326a328ea6e10446f997342ba5a",
+      "words": "8f6d20563bd81aae5edbe6942813bae3200fa09ca6a688a8e7631efb35d3f8e0"
+    },
+    "media": {
+      "duration": 478.6133125,
+      "records": "949038ce6fa1705d5b1ecb88b5bcb8c0a4353fceffce258e2d9baa7460c31fb1",
+      "rows": 149,
+      "spans": 32,
+      "srt": "a3f722671fb23a63aefe6ab72cb7f5fa13f527efdfa6d22c501122936d2a0849",
+      "words": "e28e1ebdd8dc21d056bfa8577de8777daa373fbc1df0a20a2afb648e628fd850"
+    }
+  },
+  "runs": {
+    "a2": {
+      "graph": false,
+      "seconds": [
+        35.25465,
+        4.56553,
+        10.88534,
+        1.21476,
+        4.14537,
+        10.87517,
+        114.93283
+      ],
+      "torch_peak_mib": 6028,
+      "gpu_peak_mib": 10859,
+      "gpu_start_mib": 3736,
+      "matching_jobs": 7,
+      "media_decode_batches": {
+        "eager": 16
+      }
+    },
+    "b2": {
+      "graph": true,
+      "seconds": [
+        41.06672,
+        4.24186,
+        3.82602,
+        1.09358,
+        3.67032,
+        3.97731,
+        34.57238
+      ],
+      "torch_peak_mib": 6412,
+      "gpu_peak_mib": 10671,
+      "gpu_start_mib": 3121,
+      "matching_jobs": 7,
+      "media_decode_batches": {
+        "capture": 1,
+        "replay": 14,
+        "eager": 1
+      }
+    },
+    "a3": {
+      "graph": false,
+      "seconds": [
+        23.36808,
+        2.66511,
+        5.8491,
+        0.73338,
+        2.39768,
+        5.7096,
+        94.81387
+      ],
+      "torch_peak_mib": 6028,
+      "gpu_peak_mib": 10531,
+      "gpu_start_mib": 3259,
+      "matching_jobs": 7,
+      "media_decode_batches": {
+        "eager": 16
+      }
+    },
+    "b3": {
+      "graph": true,
+      "seconds": [
+        32.96303,
+        4.70693,
+        3.99627,
+        1.18766,
+        3.74069,
+        3.94058,
+        35.03642
+      ],
+      "torch_peak_mib": 6406,
+      "gpu_peak_mib": 10783,
+      "gpu_start_mib": 3248,
+      "matching_jobs": 7,
+      "media_decode_batches": {
+        "capture": 1,
+        "replay": 14,
+        "eager": 1
+      }
+    }
+  },
+  "cold_media": {
+    "aCold": {
+      "graph": false,
+      "seconds": 150.04306,
+      "torch_peak_mib": 5988,
+      "gpu_peak_mib": 10756,
+      "gpu_start_mib": 3247,
+      "matching_jobs": 1,
+      "media_decode_batches": {
+        "eager": 16
+      }
+    },
+    "bCold": {
+      "graph": true,
+      "seconds": 61.05176,
+      "torch_peak_mib": 6166,
+      "gpu_peak_mib": 10499,
+      "gpu_start_mib": 3393,
+      "matching_jobs": 1,
+      "media_decode_batches": {
+        "capture": 1,
+        "replay": 14,
+        "eager": 1
+      }
+    }
+  }
+}

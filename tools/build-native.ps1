@@ -26,7 +26,7 @@ try {
         New-Item -ItemType Directory -Force -Path "$stage\tools","$stage\runtime-native","$stage\runtime",'dist' | Out-Null
         # Explicit allowlist. No models, user configuration, logs, projects or exports.
         foreach ($file in @('yingzi.exe','runtime-native\ffmpeg.exe','RUST.md','setup-inference.cmd',
-           'tools\inference.py','tools\setup-inference.ps1','tools\download_assets.py','tools\install_plan.ps1',
+           'tools\inference.py','tools\cuda_decode.py','tools\setup-inference.ps1','tools\download_assets.py','tools\install_plan.ps1',
            'tools\fetch.ps1','tools\speaker-model.ps1','tools\native-shortcut.ps1')) {
             Copy-Item -LiteralPath $file -Destination (Join-Path $stage $file)
         }

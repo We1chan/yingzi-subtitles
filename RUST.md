@@ -20,6 +20,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\setup-inference.
 
 同一窗口的队列、重新识别和后续工程共用推理进程。提取音频时同步预热人声检测模型。本机识别和对齐按需加载，自动模式下每批最多 4 段。推理时会预读下一批音频，显存充足时还会在独立 CUDA 流上对齐上一批。片段沿用原始序号写入检查点，推测执行的对齐结果会逐段校验，未通过的片段留到对齐阶段重试。
 
+本机识别在 CUDA 上默认对需要补齐长度的批次启用 CUDA Graph。首次遇到一种批量大小时会记录单步解码操作，后续批次可复用。单段、编码后等长的片段、较长的提示词或显存紧张时仍走原解码器。如果静态缓存放不下完整结果，会用原解码器重新识别整批，保留原有的 512 个新词元上限。推理进程最多保留两种批量大小的计算图，显存紧张时会先尝试释放这些缓存。CPU、在线识别和时间对齐沿用原模型调用。
+
 自动模式会根据当前可用显存缩小批次、推迟对齐或释放闲置模型。单段仍遇到显存不足会改用 CPU。明确选择 CPU 时不会在 GPU 上加载识别和对齐权重。长时间连续处理时显存占用可能高于旧版。空闲约 3 分钟后自动关闭推理进程，也可在「设置 → 本机模型」点击「释放推理内存」。开始本机翻译前会为翻译模型释放推理进程。
 
 ## 操作
@@ -51,7 +53,9 @@ cargo test --release --locked
 cargo test --release --locked -- --include-ignored --test-threads=1 --nocapture
 ```
 
-最后一条命令需本机模型及测试音频，也会只读检查工程库的已完成缓存。本机测速另可单独执行 `cargo test --release --locked local_benchmark -- --ignored --nocapture --test-threads=1`，需准备 `tests/fixtures/chinese.wav` 和 `tests/fixtures/english.wav`。设置环境变量 `YINGZI_METRICS=1` 可记录推理设备、每批数目和峰值显存分配。诊断时用 `YINGZI_BATCH_SIZE=1` 禁用批量，用 `YINGZI_PIPELINE=0` 禁用预读和跨批并行。网络测试使用本机回环模拟服务及测试密钥。通过 `yingzi.exe --preview 路径.png editor normal` 可在临时目录渲染演示工程。页面参数可选 home、generate、editor、edit、export、clip、settings 和 queue。最后一个参数选择 normal 或 small。
+最后一条命令需本机模型及测试音频，也会只读检查工程库的已完成缓存。本机测速另可单独执行 `cargo test --release --locked local_benchmark -- --ignored --nocapture --test-threads=1`。默认需要 `tests/fixtures/chinese.wav` 和 `tests/fixtures/english.wav`。也可将 `YINGZI_BENCH` 设为 `media`，将 `YINGZI_BENCH_MEDIA` 设为本地音视频文件的完整路径，单独测试自己的素材。每次都使用新建的临时工程。
+
+设置环境变量 `YINGZI_METRICS=1` 可记录推理设备、每批数目、解码路径和峰值显存分配。诊断时用 `YINGZI_CUDA_GRAPH=0` 关闭计算图，用 `YINGZI_BATCH_SIZE=1` 禁用批量，用 `YINGZI_PIPELINE=0` 禁用预读和跨批并行。请在启动程序前设置。网络测试使用本机回环模拟服务及测试密钥。通过 `yingzi.exe --preview 路径.png editor normal` 可在临时目录渲染演示工程。页面参数可选 home、generate、editor、edit、export、clip、settings 和 queue。最后一个参数选择 normal 或 small。
 
 ### 组件分工
 
@@ -63,6 +67,7 @@ cargo test --release --locked -- --include-ignored --test-threads=1 --nocapture
 | src/pipeline.rs、api.rs | 分段恢复、模型调度、网络接口、用量及 Windows DPAPI 密钥存储 |
 | src/inference.rs | 常驻推理进程、请求、取消及空闲回收 |
 | tools/inference.py | 本机模型推理、批量输入、CUDA 流和显存调度 |
+| tools/cuda_decode.py | Qwen3-ASR 在 CUDA 上的单步贪心解码和计算图复用 |
 | tools/installer.rs、build-native.ps1 | 安装器及按文件清单构建便携包 |
 
 本机打包使用 imageio-ffmpeg 0.6.0 提供的 FFmpeg 7.1 essentials（Gyan 构建）。许可证信息随 runtime-native 目录提供，可执行 `ffmpeg.exe -L` 查看。上游项目见 [FFmpeg](https://ffmpeg.org/)、[Gyan 构建](https://www.gyan.dev/ffmpeg/builds/) 和 [imageio-ffmpeg](https://github.com/imageio/imageio-ffmpeg)。此构建供本机验证，公开分发前须核对所含二进制的许可及对应源码。

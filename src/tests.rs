@@ -353,15 +353,8 @@ fn missing_online_checkpoint_never_starts_a_new_request() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "End-to-end local GPU/CPU benchmark, requires both fixtures and installed models"]
-fn local_benchmark() -> Result<()> {
-    use sha2::{Digest, Sha256};
-    use std::time::Instant;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let tmp = tempfile::tempdir()?;
-    let zh = root.join("tests/fixtures/chinese.wav");
-    let en = tmp.path().join("english.wav");
+fn prepare_benchmark_audio(root: &Path, dir: &Path, zh: &Path) -> Result<()> {
+    let en = dir.join("english.wav");
     extract(
         root,
         &root.join("tests/fixtures/english.wav"),
@@ -369,10 +362,9 @@ fn local_benchmark() -> Result<()> {
         &en,
         &stop_flag(),
     )?;
-    let repeat = tmp.path().join("repeat.wav");
-    let mix = tmp.path().join("mix.wav");
-    let spec = hound::WavReader::open(&zh)?.spec();
-    for (path, clips, count) in [(&repeat, vec![&zh], 12), (&mix, vec![&zh, &en], 4)] {
+    let spec = hound::WavReader::open(zh)?.spec();
+    for (name, clips, count) in [("repeat.wav", vec![zh], 12), ("mix.wav", vec![zh, &en], 4)] {
+        let path = dir.join(name);
         let mut writer = hound::WavWriter::create(path, spec)?;
         for _ in 0..count {
             for clip in &clips {
@@ -386,15 +378,41 @@ fn local_benchmark() -> Result<()> {
         }
         writer.finalize()?;
     }
+    Ok(())
+}
 
+#[test]
+#[ignore = "End-to-end local benchmark, requires installed models and fixtures or YINGZI_BENCH_MEDIA"]
+fn local_benchmark() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::time::Instant;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tmp = tempfile::tempdir()?;
+    let zh = root.join("tests/fixtures/chinese.wav");
+    let repeat = tmp.path().join("repeat.wav");
+    let mix = tmp.path().join("mix.wav");
+    let media = std::env::var_os("YINGZI_BENCH_MEDIA").map(std::path::PathBuf::from);
     let engine = crate::inference::Engine::default();
     let jobs = std::env::var("YINGZI_BENCH")
         .unwrap_or_else(|_| "short repeat mix short repeat mix".into());
+    if jobs
+        .split_whitespace()
+        .any(|s| matches!(s, "repeat" | "mix"))
+    {
+        prepare_benchmark_audio(root, tmp.path(), &zh)?;
+    }
     for name in jobs.split_whitespace() {
         let (path, language, expected) = match name {
-            "short" => (&zh, "Chinese", 1),
-            "repeat" => (&repeat, "Chinese", 12),
-            "mix" => (&mix, "", 8),
+            "short" => (&zh, "Chinese", Some(1)),
+            "repeat" => (&repeat, "Chinese", Some(12)),
+            "mix" => (&mix, "", Some(8)),
+            "media" => (
+                media.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("Set YINGZI_BENCH_MEDIA to a local audio or video file")
+                })?,
+                "",
+                None,
+            ),
             _ => anyhow::bail!("Unknown audio sample {name}"),
         };
         let dir = tempfile::tempdir_in(tmp.path())?;
@@ -415,7 +433,9 @@ fn local_benchmark() -> Result<()> {
         validate(&doc.cues)?;
         let state = read_json(&doc.cache().join("state.json"))?;
         let spans = state["spans"].as_array().unwrap().len();
-        assert_eq!(spans, expected);
+        if let Some(count) = expected {
+            assert_eq!(spans, count);
+        }
         let sha = |buf: &[u8]| format!("{:x}", Sha256::digest(buf));
         let srt = fs::read(doc.work().join("original.srt"))?;
         println!(

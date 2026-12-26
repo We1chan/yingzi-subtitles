@@ -59,6 +59,19 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.load.call_count, 2)
         self.assertTrue(s.stats["cpu_fallback"])
 
+    def test_low_memory_releases_graphs_before_weights(self):
+        s = self.session
+        s.ensure("asr")
+        s.ensure("align")
+        graphs = {4: object()}
+        s.models["asr"] = ("cuda", MagicMock(model=MagicMock(graphs=graphs)))
+        self.budget.side_effect = lambda: 950 if graphs else 1200
+        s.trim()
+        self.assertFalse(graphs)
+        self.assertTrue(s.stats["graphs_released"])
+        self.assertTrue(s.gpu("asr") and s.gpu("align"))
+        self.clear.assert_not_called()
+
     def test_batch_oom_halves_then_falls_back_without_reordering(self):
         s = self.session
         s.ensure("asr")
