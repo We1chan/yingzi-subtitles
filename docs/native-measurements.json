@@ -1,0 +1,267 @@
+{
+  "date": "2026-12-27",
+  "gpu": "GeForce RTX 4080 Laptop GPU (12 GB)",
+  "toolkit": "12.8.1",
+  "torch": "2.8.0+cu128",
+  "models": [
+    {
+      "repo": "Qwen/Qwen3-ASR-1.7B",
+      "revision": "7278e1e70fe206f11671096ffdd38061171dd6e5"
+    },
+    {
+      "repo": "Qwen/Qwen3-ForcedAligner-0.6B",
+      "revision": "c7cbfc2048c462b0d63a45797104fc9db3ad62b7"
+    }
+  ],
+  "metric": "Wall time in seconds for Runner::generate, no translation or prior recognition cache. First short request starts a fresh worker, subsequent requests share it. Runs are sequential, not controlled for OS page cache or background load.",
+  "runs": {
+    "python": [
+      {
+        "duration": 4.2039375,
+        "records": "6854cd65ce547c2e844e2b729150a63b3701611d4622c65ac62d3c09ec263de9",
+        "rows": 1,
+        "seconds": 62.5186766,
+        "spans": 1,
+        "srt": "52414cd256deb89667e72472654d93e9f2edb97e43e61a2224d97cae548339df",
+        "tag": "short",
+        "words": "44a99988e0900bf4e3e4056763eb79a94e0c59b0a3eecb099be038efdc010e7e"
+      },
+      {
+        "duration": 4.2039375,
+        "records": "6854cd65ce547c2e844e2b729150a63b3701611d4622c65ac62d3c09ec263de9",
+        "rows": 1,
+        "seconds": 2.1338686,
+        "spans": 1,
+        "srt": "52414cd256deb89667e72472654d93e9f2edb97e43e61a2224d97cae548339df",
+        "tag": "short",
+        "words": "44a99988e0900bf4e3e4056763eb79a94e0c59b0a3eecb099be038efdc010e7e"
+      },
+      {
+        "duration": 69.64725,
+        "records": "0a62a1a66488dc98fc2cf6444c5c03f8abf45b9ac9d694d2c0cc4cae828b69ae",
+        "rows": 12,
+        "seconds": 7.7194247,
+        "spans": 12,
+        "srt": "3e0637d0f9ea44a521364a0061554ab3bcbe613cfc3a2ea99e99d28a66560328",
+        "tag": "repeat",
+        "words": "0c4e2997da133db3382231130589793c1178029dddfa17238f84a9e5b5a7e846"
+      },
+      {
+        "duration": 89.82075,
+        "records": "ffce15e7695dc82fcb979001b93923f2b72a7a87bc5eb15623fc6e5d77a6569c",
+        "rows": 24,
+        "seconds": 5.6008596,
+        "spans": 8,
+        "srt": "1ad614b416122e030b7e1fe79e616cb9ba209326a328ea6e10446f997342ba5a",
+        "tag": "mix",
+        "words": "8f6d20563bd81aae5edbe6942813bae3200fa09ca6a688a8e7631efb35d3f8e0"
+      },
+      {
+        "duration": 478.6133125,
+        "records": "949038ce6fa1705d5b1ecb88b5bcb8c0a4353fceffce258e2d9baa7460c31fb1",
+        "rows": 149,
+        "seconds": 52.567408,
+        "spans": 32,
+        "srt": "a3f722671fb23a63aefe6ab72cb7f5fa13f527efdfa6d22c501122936d2a0849",
+        "tag": "media",
+        "words": "e28e1ebdd8dc21d056bfa8577de8777daa373fbc1df0a20a2afb648e628fd850"
+      },
+      {
+        "duration": 26.6333125,
+        "records": "219cb29a34092a6f88b6aae8986caabd8adb594ebc9f275fffc4a3968a378e4d",
+        "rows": 8,
+        "seconds": 3.1577922,
+        "spans": 2,
+        "srt": "72bf74fbad4461c3a934232a316ae0c9dd329f6bf1b7aee154de2bb4b3288dd1",
+        "tag": "ja",
+        "words": "b3bb92fcfcf2777214d1fcde4d33fa2089ac45949a41ac0ad5eb2c5b86cfba15"
+      }
+    ],
+    "python_repeat": [
+      {
+        "duration": 4.2039375,
+        "records": "6854cd65ce547c2e844e2b729150a63b3701611d4622c65ac62d3c09ec263de9",
+        "rows": 1,
+        "seconds": 50.3104367,
+        "spans": 1,
+        "srt": "52414cd256deb89667e72472654d93e9f2edb97e43e61a2224d97cae548339df",
+        "tag": "short",
+        "words": "44a99988e0900bf4e3e4056763eb79a94e0c59b0a3eecb099be038efdc010e7e"
+      },
+      {
+        "duration": 4.2039375,
+        "records": "6854cd65ce547c2e844e2b729150a63b3701611d4622c65ac62d3c09ec263de9",
+        "rows": 1,
+        "seconds": 1.419832,
+        "spans": 1,
+        "srt": "52414cd256deb89667e72472654d93e9f2edb97e43e61a2224d97cae548339df",
+        "tag": "short",
+        "words": "44a99988e0900bf4e3e4056763eb79a94e0c59b0a3eecb099be038efdc010e7e"
+      },
+      {
+        "duration": 69.64725,
+        "records": "0a62a1a66488dc98fc2cf6444c5c03f8abf45b9ac9d694d2c0cc4cae828b69ae",
+        "rows": 12,
+        "seconds": 5.969623,
+        "spans": 12,
+        "srt": "3e0637d0f9ea44a521364a0061554ab3bcbe613cfc3a2ea99e99d28a66560328",
+        "tag": "repeat",
+        "words": "0c4e2997da133db3382231130589793c1178029dddfa17238f84a9e5b5a7e846"
+      },
+      {
+        "duration": 89.82075,
+        "records": "ffce15e7695dc82fcb979001b93923f2b72a7a87bc5eb15623fc6e5d77a6569c",
+        "rows": 24,
+        "seconds": 4.7618395,
+        "spans": 8,
+        "srt": "1ad614b416122e030b7e1fe79e616cb9ba209326a328ea6e10446f997342ba5a",
+        "tag": "mix",
+        "words": "8f6d20563bd81aae5edbe6942813bae3200fa09ca6a688a8e7631efb35d3f8e0"
+      },
+      {
+        "duration": 478.6133125,
+        "records": "949038ce6fa1705d5b1ecb88b5bcb8c0a4353fceffce258e2d9baa7460c31fb1",
+        "rows": 149,
+        "seconds": 39.0278818,
+        "spans": 32,
+        "srt": "a3f722671fb23a63aefe6ab72cb7f5fa13f527efdfa6d22c501122936d2a0849",
+        "tag": "media",
+        "words": "e28e1ebdd8dc21d056bfa8577de8777daa373fbc1df0a20a2afb648e628fd850"
+      },
+      {
+        "duration": 26.6333125,
+        "records": "219cb29a34092a6f88b6aae8986caabd8adb594ebc9f275fffc4a3968a378e4d",
+        "rows": 8,
+        "seconds": 2.6686763,
+        "spans": 2,
+        "srt": "72bf74fbad4461c3a934232a316ae0c9dd329f6bf1b7aee154de2bb4b3288dd1",
+        "tag": "ja",
+        "words": "b3bb92fcfcf2777214d1fcde4d33fa2089ac45949a41ac0ad5eb2c5b86cfba15"
+      }
+    ],
+    "native": [
+      {
+        "duration": 4.2039375,
+        "records": "6854cd65ce547c2e844e2b729150a63b3701611d4622c65ac62d3c09ec263de9",
+        "rows": 1,
+        "seconds": 12.4691331,
+        "spans": 1,
+        "srt": "52414cd256deb89667e72472654d93e9f2edb97e43e61a2224d97cae548339df",
+        "tag": "short",
+        "words": "44a99988e0900bf4e3e4056763eb79a94e0c59b0a3eecb099be038efdc010e7e"
+      },
+      {
+        "duration": 4.2039375,
+        "records": "6854cd65ce547c2e844e2b729150a63b3701611d4622c65ac62d3c09ec263de9",
+        "rows": 1,
+        "seconds": 1.1708317,
+        "spans": 1,
+        "srt": "52414cd256deb89667e72472654d93e9f2edb97e43e61a2224d97cae548339df",
+        "tag": "short",
+        "words": "44a99988e0900bf4e3e4056763eb79a94e0c59b0a3eecb099be038efdc010e7e"
+      },
+      {
+        "duration": 69.64725,
+        "records": "0a62a1a66488dc98fc2cf6444c5c03f8abf45b9ac9d694d2c0cc4cae828b69ae",
+        "rows": 12,
+        "seconds": 3.5650623,
+        "spans": 12,
+        "srt": "3e0637d0f9ea44a521364a0061554ab3bcbe613cfc3a2ea99e99d28a66560328",
+        "tag": "repeat",
+        "words": "0c4e2997da133db3382231130589793c1178029dddfa17238f84a9e5b5a7e846"
+      },
+      {
+        "duration": 89.82075,
+        "records": "ffce15e7695dc82fcb979001b93923f2b72a7a87bc5eb15623fc6e5d77a6569c",
+        "rows": 24,
+        "seconds": 4.1213781,
+        "spans": 8,
+        "srt": "1ad614b416122e030b7e1fe79e616cb9ba209326a328ea6e10446f997342ba5a",
+        "tag": "mix",
+        "words": "8f6d20563bd81aae5edbe6942813bae3200fa09ca6a688a8e7631efb35d3f8e0"
+      },
+      {
+        "duration": 478.6133125,
+        "records": "949038ce6fa1705d5b1ecb88b5bcb8c0a4353fceffce258e2d9baa7460c31fb1",
+        "rows": 149,
+        "seconds": 32.2224362,
+        "spans": 32,
+        "srt": "a3f722671fb23a63aefe6ab72cb7f5fa13f527efdfa6d22c501122936d2a0849",
+        "tag": "media",
+        "words": "e28e1ebdd8dc21d056bfa8577de8777daa373fbc1df0a20a2afb648e628fd850"
+      },
+      {
+        "duration": 26.6333125,
+        "records": "219cb29a34092a6f88b6aae8986caabd8adb594ebc9f275fffc4a3968a378e4d",
+        "rows": 8,
+        "seconds": 2.1894223,
+        "spans": 2,
+        "srt": "eca42280572ab44cbb8847a99028f5ba3bdcdbd85b693ecdb533468702d7b377",
+        "tag": "ja",
+        "words": "79d7ae3fa13215024e393f266601544a63c859c1bdc79136c7bd57064a6e0238"
+      }
+    ],
+    "native_repeat": [
+      {
+        "duration": 4.2039375,
+        "records": "6854cd65ce547c2e844e2b729150a63b3701611d4622c65ac62d3c09ec263de9",
+        "rows": 1,
+        "seconds": 15.4390886,
+        "spans": 1,
+        "srt": "52414cd256deb89667e72472654d93e9f2edb97e43e61a2224d97cae548339df",
+        "tag": "short",
+        "words": "44a99988e0900bf4e3e4056763eb79a94e0c59b0a3eecb099be038efdc010e7e"
+      },
+      {
+        "duration": 4.2039375,
+        "records": "6854cd65ce547c2e844e2b729150a63b3701611d4622c65ac62d3c09ec263de9",
+        "rows": 1,
+        "seconds": 1.3542026,
+        "spans": 1,
+        "srt": "52414cd256deb89667e72472654d93e9f2edb97e43e61a2224d97cae548339df",
+        "tag": "short",
+        "words": "44a99988e0900bf4e3e4056763eb79a94e0c59b0a3eecb099be038efdc010e7e"
+      },
+      {
+        "duration": 69.64725,
+        "records": "0a62a1a66488dc98fc2cf6444c5c03f8abf45b9ac9d694d2c0cc4cae828b69ae",
+        "rows": 12,
+        "seconds": 4.4280316,
+        "spans": 12,
+        "srt": "3e0637d0f9ea44a521364a0061554ab3bcbe613cfc3a2ea99e99d28a66560328",
+        "tag": "repeat",
+        "words": "0c4e2997da133db3382231130589793c1178029dddfa17238f84a9e5b5a7e846"
+      },
+      {
+        "duration": 89.82075,
+        "records": "ffce15e7695dc82fcb979001b93923f2b72a7a87bc5eb15623fc6e5d77a6569c",
+        "rows": 24,
+        "seconds": 4.0320285,
+        "spans": 8,
+        "srt": "1ad614b416122e030b7e1fe79e616cb9ba209326a328ea6e10446f997342ba5a",
+        "tag": "mix",
+        "words": "8f6d20563bd81aae5edbe6942813bae3200fa09ca6a688a8e7631efb35d3f8e0"
+      },
+      {
+        "duration": 478.6133125,
+        "records": "949038ce6fa1705d5b1ecb88b5bcb8c0a4353fceffce258e2d9baa7460c31fb1",
+        "rows": 149,
+        "seconds": 35.0541057,
+        "spans": 32,
+        "srt": "a3f722671fb23a63aefe6ab72cb7f5fa13f527efdfa6d22c501122936d2a0849",
+        "tag": "media",
+        "words": "e28e1ebdd8dc21d056bfa8577de8777daa373fbc1df0a20a2afb648e628fd850"
+      },
+      {
+        "duration": 26.6333125,
+        "records": "219cb29a34092a6f88b6aae8986caabd8adb594ebc9f275fffc4a3968a378e4d",
+        "rows": 8,
+        "seconds": 2.0256815,
+        "spans": 2,
+        "srt": "eca42280572ab44cbb8847a99028f5ba3bdcdbd85b693ecdb533468702d7b377",
+        "tag": "ja",
+        "words": "79d7ae3fa13215024e393f266601544a63c859c1bdc79136c7bd57064a6e0238"
+      }
+    ]
+  }
+}

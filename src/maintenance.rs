@@ -268,7 +268,12 @@ fn compare(root: &Path, path: &Path, start: usize, count: usize, limit: u64) -> 
 pub fn is_command(args: &[OsString]) -> bool {
     matches!(
         args.first().and_then(|x| x.to_str()),
-        Some("--migrate-projects" | "--organize-projects" | "--evaluate-translation")
+        Some(
+            "--migrate-projects"
+                | "--organize-projects"
+                | "--evaluate-translation"
+                | "--install-models"
+        )
     )
 }
 pub fn run(root: &Path, args: &[OsString]) -> Result<()> {
@@ -286,6 +291,17 @@ pub fn run(root: &Path, args: &[OsString]) -> Result<()> {
             .unwrap_or(default))
     };
     let action = args[0].to_string_lossy();
+    if action == "--install-models" {
+        return crate::assets::setup(
+            root,
+            arg("--profile")
+                .and_then(|s| s.to_str())
+                .context("请指定安装方案")?,
+            arg("--device")
+                .and_then(|s| s.to_str())
+                .context("请指定安装设备")?,
+        );
+    }
     let log = root.join("logs");
     let eval = action == "--evaluate-translation";
     let output = arg(if eval { "--output" } else { "--report" })

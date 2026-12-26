@@ -1,13 +1,13 @@
 # 映字 · 本地双语字幕工作台
 
-映字是面向 Windows 的字幕编辑器。Rust 桌面程序负责媒体播放、工程管理、字幕校对、切片、网络请求和成品导出。语音识别、对齐与说话人分析按需启动本地 Python 推理进程。
+映字是面向 Windows 的字幕编辑器。Rust 桌面程序负责媒体播放、工程管理、字幕校对、切片、网络请求和成品导出。[Rust / C++ 原生推理引擎](docs/native-inference.md)负责语音识别、时间对齐和说话人分析，支持 CPU 和 CUDA。
 
 ![映字字幕校对工作台](docs/rust-workbench.png)
 
 ## 开始使用
 
 1. 在安装目录运行 **yingzi.exe**。打开音视频或已有工程，也可以把多个媒体文件拖到窗口中加入队列。
-2. 初次生成字幕时运行 **setup-inference.cmd** 准备推理组件。已有字幕可先载入媒体，再导入 SRT。识别、翻译和 AI 校对的在线选项需要单独配置，使用时可能产生费用。
+2. 初次生成字幕时可在「管理模型」下载权重，或运行 **setup-inference.cmd**。已有 Qwen 模型可直接复用。已有字幕可先载入媒体，再导入 SRT。识别、翻译和 AI 校对的在线选项需要单独配置，使用时可能产生费用。
 3. 在「检查字幕」里单击定位，双击编辑。用 Ctrl+Enter 标记已校对并跳至下一条。可按文字、待翻译、质量提示和校对状态筛选。
 4. 在「保存成品」导出原文、中文或双语 SRT、VTT、ASS，也可合成带字幕的 MP4。快速切片另支持 M4A、MP3、WAV 和 FLAC。
 
@@ -23,7 +23,7 @@
 - [功能迁移和兼容性验证](VALIDATION.md)
 - [本机推理性能与复现方法](docs/inference-performance.md)
 
-从源码构建需 Rust、Windows 链接工具和带 libass 的 FFmpeg。运行以下命令可生成桌面程序、便携 ZIP 及 Windows 安装器。发布包不包含私人设置、媒体或模型。
+在 Windows x64 的 MSVC 开发者 PowerShell 中使用 Rust stable 构建。脚本会按校验值获取 LibTorch、ONNX Runtime、Silero VAD 和 FFmpeg。默认在已配置 CUDA Toolkit 的环境下构建 CUDA 版，其余环境构建 CPU 版。安装包和便携包均含原生运行库，单独下载 Qwen 权重。用户设置、媒体和工程不会打包。
 
 ~~~powershell
 .\tools\build-native.ps1 -Package

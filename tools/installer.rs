@@ -2,7 +2,7 @@
 // Build with tools/build-native.ps1 -Package. Only the explicit allowlist is embedded.
 use std::{
     env, fs,
-    io::{self, Write},
+    io::{self, Read, Seek, SeekFrom},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
@@ -25,11 +25,24 @@ fn windows_tool(path: &str) -> io::Result<Command> {
     Ok(cmd)
 }
 fn unpack(target: &Path) -> io::Result<()> {
+    // A CUDA runtime ZIP is several GB. Read the appended archive in a
+    // stream so that it never enters a Rust object file or a PE section.
+    let mut source = fs::File::open(env::current_exe()?)?;
+    let mut footer = [0u8; 16];
+    let end = source.seek(SeekFrom::End(-16))?;
+    source.read_exact(&mut footer)?;
+    let length = u64::from_le_bytes(footer[..8].try_into().unwrap());
+    if &footer[8..] != b"YINGZI01" || length == 0 || length >= end {
+        return Err(io::Error::other("安装包不完整，请重新下载"));
+    }
+    source.seek(SeekFrom::Start(end - length))?;
     fs::create_dir_all(target)?;
     let archive = target.join(format!("yingzi-{}.zip", std::process::id()));
     let mut f = fs::File::create_new(&archive)?;
     let extract = (|| {
-        f.write_all(include_bytes!(env!("YINGZI_PAYLOAD")))?;
+        if io::copy(&mut source.take(length), &mut f)? != length {
+            return Err(io::Error::other("读取安装包失败"));
+        }
         f.sync_all()?;
         drop(f);
         let output = windows_tool("tar.exe")?

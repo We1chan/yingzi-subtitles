@@ -13,6 +13,30 @@ use std::{
 
 const IDLE: Duration = Duration::from_secs(180);
 
+const WORKER: &str = "runtime-native/inference/yingzi-infer.exe";
+const RUNTIME: &[&str] = &[
+    "yingzi_torch.dll",
+    "torch_cpu.dll",
+    "c10.dll",
+    "onnxruntime.dll",
+    "silero_vad.onnx",
+];
+
+pub fn ready(root: &Path) -> bool {
+    root.join(WORKER).is_file()
+        && RUNTIME
+            .iter()
+            .all(|file| root.join("runtime-native/inference").join(file).is_file())
+}
+
+pub fn ensure_ready(root: &Path) -> Result<()> {
+    ensure!(
+        ready(root),
+        "原生推理组件不完整，请重新解压映字或从源码构建"
+    );
+    Ok(())
+}
+
 #[derive(Default, Clone)]
 pub struct Engine(Arc<Mutex<Option<Worker>>>);
 
@@ -91,13 +115,10 @@ impl Engine {
 
 impl Worker {
     fn start(root: &Path) -> Result<Self> {
-        let exe = root.join(".venv/Scripts/python.exe");
-        ensure!(exe.exists(), "未安装本地推理组件。请安装模型环境后重试");
+        ensure_ready(root)?;
         let mut process = Process(
-            cmd(exe)
+            cmd(root.join(WORKER))
                 .current_dir(root)
-                .args(["-u", "-B", "tools/inference.py"])
-                .env("PYTHONUTF8", "1")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -144,6 +165,20 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     #[test]
+    fn missing_components_fail_before_spawn() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let exe = root.join(WORKER);
+        std::fs::create_dir_all(exe.parent().unwrap())?;
+        std::fs::write(&exe, [])?;
+        for file in RUNTIME {
+            assert!(ensure_ready(root).is_err());
+            std::fs::write(exe.with_file_name(file), [])?;
+        }
+        ensure_ready(root)
+    }
+
+    #[test]
     fn cancelled_request_never_starts_a_worker() {
         let engine = Engine::default();
         let stop = stop_flag();
@@ -156,14 +191,14 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires local Python and Silero VAD"]
+    #[ignore = "Requires the native runtime and Silero VAD"]
     fn cancel_restart_and_expire() -> Result<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let engine = Engine::default();
         let stop = stop_flag();
         let result = thread::scope(|scope| {
             scope.spawn(|| {
-                thread::sleep(Duration::from_millis(200));
+                thread::sleep(Duration::from_millis(10));
                 stop.store(true, Ordering::Relaxed);
             });
             engine.infer(root, &stop, "warm", "cpu", json!({}))

@@ -907,7 +907,7 @@ impl Studio {
                 }
             });
         });
-        let ready = self.root.join(".venv/Scripts/python.exe").is_file()
+        let ready = crate::inference::ready(&self.root)
             && api::model_path(&self.root, &self.settings, "align_model")
                 .join("config.json")
                 .is_file()
@@ -1265,7 +1265,7 @@ impl Studio {
                     if u.button("打开模型目录").clicked(){open_folder(&self.root.join("models"));}
                     if self.active.is_none() && self.engine.resident() && u.button("释放推理内存").clicked(){self.engine.release();}
                 });
-                hint(u,"模型按显存余量加载，空闲 3 分钟自动释放。首次使用可运行 setup-inference.cmd 安装推理环境。");
+                hint(u,"原生推理引擎空闲 3 分钟后自动释放。首次使用可在这里下载模型。");
             });
             });
         });

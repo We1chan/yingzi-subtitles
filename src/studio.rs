@@ -994,41 +994,13 @@ impl Studio {
                     )?));
                 }
                 ensure!(!assets.is_empty(), "所选组件已安装");
-                let python = root.join(".venv/Scripts/python.exe");
-                ensure!(
-                    python.is_file(),
-                    "请先运行 setup-inference.cmd 安装推理环境"
-                );
                 for (i, asset) in assets.iter().enumerate() {
                     check(&stop)?;
                     let _ = tx.send(Response::Progress(
                         i as f32 / assets.len() as f32,
                         format!("下载 {asset}  ·  第 {} / {} 项", i + 1, assets.len()),
                     ));
-                    let mut command = if *asset == "speaker" {
-                        let mut c = cmd("powershell.exe");
-                        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-                            .arg(root.join("tools/speaker-model.ps1"));
-                        c
-                    } else {
-                        let mut c = cmd(&python);
-                        c.args(["-B", "-u"])
-                            .arg(root.join("tools/download_assets.py"))
-                            .arg(asset);
-                        c
-                    };
-                    let mut child = Process(command.current_dir(&root).spawn()?);
-                    loop {
-                        check(&stop)?;
-                        if let Some(code) = child.0.try_wait()? {
-                            ensure!(
-                                code.success(),
-                                "组件 {asset} 下载失败，请检查网络和剩余空间"
-                            );
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(150));
-                    }
+                    crate::assets::install(&root, asset, &stop)?;
                 }
                 Ok(Outcome::Notice("本机组件下载完成".into()))
             };

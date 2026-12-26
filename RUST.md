@@ -12,25 +12,21 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\register_project
 
 ### 准备模型
 
-已有本项目的 .venv 和模型时可以直接复用。双击 **setup.cmd** 可以选择仅生成原文、在线翻译或完全本地三种方案，并创建快捷方式、注册工程关联。源码目录还需要下文列出的 Rust 构建工具。
+双击 **setup.cmd** 可选择仅原文、在线翻译或完全本地三种方案，并创建快捷方式、注册工程关联。也可在「管理模型」按需下载。双击 **setup-inference.cmd** 可单独下载缺少的语音模型。两种方式都复用已安装的权重，并保留翻译偏好和接口设置。
 
-新环境需要 uv 或带 py 启动器的 Python 3.12。运行 `setup-inference.cmd` 将安装推理依赖、语音识别、对齐和说话人模型。可指定 `-Device cpu`。使用 `-Profile local` 还会下载本机翻译模型和 llama.cpp 的 CUDA 运行时。可先运行以下命令查看下载计划和空间估算。
+~~~powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\setup-inference.ps1 -Profile original -Device auto -PlanOnly
+~~~
 
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\setup-inference.ps1 -PlanOnly
-```
-
-本机识别使用 Qwen3-ASR-1.7B，时间对齐使用 Qwen3-ForcedAligner-0.6B。在线识别仍需本机人声检测和对齐组件。运行时只有本机模型推理调用 Python。安装时另复用项目原有的模型下载工具。语音模型及推理库没有打入安装包。
+移除末尾的 -PlanOnly 即可执行安装。-Device 可选 auto、cpu 或 cuda，-Profile 可选 original、online 或 local。安装时请先关闭映字。本地识别使用 Qwen3-ASR-1.7B，时间对齐使用 Qwen3-ForcedAligner-0.6B。在线识别仍需本机人声检测和对齐。自动下载经由 Hugging Face 和 GitHub，可用环境变量 HF_TOKEN 指定授权令牌。已有本地权重时，转写和对齐可离线使用。
 
 本机翻译使用 GGUF 模型和 llama-server。CPU 模式使用一个请求槽并关闭 GPU 卸载。自动模式优先并行处理四条字幕，若服务启动失败会改为单路重试。两种模式都通过仅监听本机回环地址的临时服务处理文本。
 
 ### 连续处理和内存
 
-同一窗口的队列、重新识别和后续工程共用推理进程。提取音频时同步预热人声检测模型。本机识别和对齐按需加载，自动模式下每批最多 4 段。推理时会预读下一批音频，显存充足时还会在独立 CUDA 流上对齐上一批。片段沿用原始序号写入检查点，推测执行的对齐结果会逐段校验，未通过的片段留到对齐阶段重试。
+同一窗口的队列、重新识别和后续工程共用原生进程。提取音频时预热人声检测模型。自动模式下每批最多四段，长片段每批最多两段，CPU 模式逐段处理。适合的 CUDA 批次会复用解码计算图。显存不足时会先释放其他模型，自动模式遇到显存分配失败时可回退到 CPU。
 
-本机识别在 CUDA 上默认对需要补齐长度的批次启用 CUDA Graph。首次遇到一种批量大小时会记录单步解码操作，后续批次可复用。单段、编码后等长的片段、较长的提示词或显存紧张时仍走原解码器。如果静态缓存放不下完整结果，会用原解码器重新识别整批，保留原有的 512 个新词元上限。推理进程最多保留两种批量大小的计算图，显存紧张时会先尝试释放这些缓存。CPU、在线识别和时间对齐沿用原模型调用。
-
-自动模式会根据当前可用显存缩小批次、推迟对齐或释放闲置模型。单段仍遇到显存不足会改用 CPU。明确选择 CPU 时不会在 GPU 上加载识别和对齐权重。长时间连续处理时显存占用会随同时驻留的模型增加。空闲约 3 分钟后自动关闭推理进程，也可在「设置 → 本机模型」点击「释放推理内存」。开始本机翻译前会为翻译模型释放推理进程。
+空闲约三分钟后自动释放模型，也可在「服务设置」手动释放。开始本机翻译前会释放语音推理进程。旧引擎完成的字幕和工程仍可编辑，未完成的旧断点需要重新生成。日语按字符对齐，韩语按空格分词，时间轴可能与旧工程不同。
 
 ## 操作
 
@@ -72,20 +68,22 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\setup-inference.
 
 ## 从源码构建
 
-在 Windows x64 使用 Rust stable。需要支持 libass 的 `runtime-native/ffmpeg.exe` 或已安装 imageio-ffmpeg 的项目 .venv。GNU 工具链可设置环境变量 MINGW_BIN 指向包含 windres 的工具目录，以写入资源图标。构建脚本优先使用工程目录 .cache 下的 Rust 工具链，其次使用 PATH。
+需要 Rust stable、支持 C++17 的 MSVC x64 和 Windows SDK。请在 x64 MSVC 开发者 PowerShell 中执行。CUDA 版另需 CUDA Toolkit 12.8 和对应的 CUDA_PATH。GNU Rust 工具链可设置 MINGW_BIN 指向 windres 的工具目录，以写入资源图标。构建脚本优先使用工程目录 .cache 下的 Rust 工具链，其次使用 PATH。
 
-```powershell
-.\tools\build-native.ps1 -Package
-cargo fmt --check
+脚本从上游获取校验过的 C++ SDK、动态库和 FFmpeg。首次构建需要网络，后续可复用 .cache/sdk。可通过 YINGZI_SDK_CACHE 指定共享缓存路径。仅需本地运行可去掉 -Package。安装器流式读取附加的 ZIP，支持超过 2 GB 的 CUDA 包。交付范围和复测参数见[原生推理说明](docs/native-inference.md)。
+
+~~~powershell
+.\tools\build-native.ps1 -Device cpu -Package
+.\tools\build-native.ps1 -Device cuda -Package
+cargo fmt --all --check
 cargo clippy --release --all-targets --locked -- -D warnings
 cargo test --release --locked
-.\.venv\Scripts\python.exe -B -m unittest tests.test_installation tests.test_inference_session tests.test_cuda_decode
 cargo test --release --locked -- --include-ignored --test-threads=1 --nocapture
-```
+~~~
 
 最后一条命令需本机模型及测试音频，也会只读检查工程库的已完成缓存。本机测速另可单独执行 `cargo test --release --locked local_benchmark -- --ignored --nocapture --test-threads=1`。默认需要 `tests/fixtures/chinese.wav` 和 `tests/fixtures/english.wav`。也可将 `YINGZI_BENCH` 设为 `media`，将 `YINGZI_BENCH_MEDIA` 设为本地音视频文件的完整路径，单独测试自己的素材。每次都使用新建的临时工程。
 
-设置环境变量 `YINGZI_METRICS=1` 可记录推理设备、每批数目、解码路径和峰值显存分配。诊断时用 `YINGZI_CUDA_GRAPH=0` 关闭计算图，用 `YINGZI_BATCH_SIZE=1` 禁用批量，用 `YINGZI_PIPELINE=0` 禁用预读和跨批并行。请在启动程序前设置。网络测试使用本机回环模拟服务及测试密钥。通过 `yingzi.exe --preview 路径.png editor normal` 可在临时目录渲染演示工程。页面参数可选 home、generate、editor、edit、export、clip、settings 和 queue。最后一个参数选择 normal 或 small。
+设置环境变量 YINGZI_METRICS=1 可记录推理设备、解码路径和请求耗时。启动前设置 YINGZI_NATIVE_EAGER=1 可关闭 CUDA Graph。网络测试只使用本机回环模拟服务及测试密钥。可用 `yingzi.exe --preview 路径.png editor normal` 在临时目录渲染演示工程。页面参数有 home、generate、editor、edit、export、clip、settings 和 queue，最后一个参数选择 normal 或 small。
 
 ### 组件分工
 
@@ -96,8 +94,8 @@ cargo test --release --locked -- --include-ignored --test-threads=1 --nocapture
 | src/media.rs、strip.rs | FFmpeg 编解码、播放、波形和缩略图 |
 | src/pipeline.rs、api.rs | 分段恢复、模型调度、网络接口、用量及 Windows DPAPI 密钥存储 |
 | src/inference.rs | 常驻推理进程、请求、取消及空闲回收 |
-| tools/inference.py | 本机模型推理、批量输入、CUDA 流和显存调度 |
-| tools/cuda_decode.py | Qwen3-ASR 在 CUDA 上的单步贪心解码和计算图复用 |
+| native/、src/assets.rs | Rust 音频、分词、聚类、模型管理与 C++ 本机推理 |
+| tools/native-deps.ps1、build-inference.ps1 | 下载校验 SDK、编译 C++ 和组装运行库 |
 | tools/installer.rs、build-native.ps1 | 安装器及按文件清单构建便携包 |
 
-本机打包使用 imageio-ffmpeg 0.6.0 提供的 FFmpeg 7.1 essentials（Gyan 构建）。许可证信息随 runtime-native 目录提供，可执行 `ffmpeg.exe -L` 查看。上游项目见 [FFmpeg](https://ffmpeg.org/)、[Gyan 构建](https://www.gyan.dev/ffmpeg/builds/) 和 [imageio-ffmpeg](https://github.com/imageio/imageio-ffmpeg)。此构建供本机验证，公开分发前须核对所含二进制的许可及对应源码。
+本机打包使用 FFmpeg 7.1.1 essentials（Gyan 构建）。许可证信息随 runtime-native 目录提供，可执行 `ffmpeg.exe -L` 查看。上游项目见 [FFmpeg](https://ffmpeg.org/)和 [Gyan 构建](https://www.gyan.dev/ffmpeg/builds/)。此构建供本机验证，公开分发前须核对所含二进制的许可及对应源码。

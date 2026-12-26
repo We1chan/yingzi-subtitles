@@ -5,9 +5,6 @@ runtime/
 output/
 projects/
 logs/
-__pycache__/
-*.pyc
-.pytest_cache/
 settings.json
 tests/fixtures/
 .env

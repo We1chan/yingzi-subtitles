@@ -8,8 +8,10 @@ $shell = New-Object -ComObject WScript.Shell
 $path = Join-Path $desktop '映字 - 双语字幕.lnk'
 if (Test-Path -LiteralPath $path) {
     $current = $shell.CreateShortcut($path)
-    $old = $current.TargetPath -eq (Join-Path $root '.venv\Scripts\pythonw.exe') -and
-        $current.Arguments.Trim('"') -eq (Join-Path $root 'main.py')
+    # Repair a broken launcher from this installation only.
+    $old = $current.WorkingDirectory -eq $root -and
+        $current.TargetPath.StartsWith(($root + '\'), [StringComparison]::OrdinalIgnoreCase) -and
+        !(Test-Path -LiteralPath $current.TargetPath -PathType Leaf)
     if (-not $old -and $current.TargetPath -ne $exe) {
         if ($UpgradeOnly) { return }
         $path = Join-Path $desktop '映字.lnk'

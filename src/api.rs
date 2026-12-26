@@ -24,6 +24,10 @@ pub fn settings(root: &Path) -> Result<Value> {
         json!({})
     };
     ensure!(v.is_object(), "设置文件无效");
+    // The only engine is native. Ignore an obsolete selection on upgrades.
+    if let Some(settings) = v.as_object_mut() {
+        settings.remove("inference_backend");
+    }
     for k in [ASR, LLM] {
         if !v[k].is_object() {
             v[k] = json!({"base_url":"https://api.openai.com/v1","model":if k==ASR{"gpt-transcribe"}else{""}});
@@ -745,29 +749,19 @@ impl Api {
 }
 
 #[test]
-#[ignore = "Uses the inference environment's Python interpreter as a loopback server"]
+#[ignore = "Builds a loopback translation server fixture with rustc"]
 fn translation_device_and_fallback() -> Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let tmp = tempfile::tempdir()?;
-    let script = tmp.path().join("server.py");
+    let server = tmp.path().join("mock-server.exe");
     let attempts = tmp.path().join("attempts.txt");
-    std::fs::write(
-        &script,
-        r#"import http.server, sys
-args=sys.argv
-def arg(key): return args[args.index(key)+1]
-slots=arg('--parallel')
-with open(args[1],'a') as log: log.write(f"{arg('-ngl')},{slots},{arg('-c')}\n")
-if args[2]=='fail_multi' and slots=='4': sys.exit(1)
-class Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        ok=self.path=='/health' and self.headers['Authorization']=='Bearer '+arg('--api-key')
-        self.send_response(200 if ok else 403)
-        self.end_headers()
-    def log_message(self,*args): pass
-http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),Handler).serve_forever()
-"#,
-    )?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/server.rs");
+    let status = cmd("rustc")
+        .arg("--edition=2021")
+        .arg(fixture)
+        .arg("-o")
+        .arg(&server)
+        .status()?;
+    ensure!(status.success(), "编译本机模拟服务失败");
     for (device, mode, expected) in [
         ("cpu", "normal", 1),
         ("auto", "normal", 4),
@@ -775,8 +769,8 @@ http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),Handler).serve_forever()
     ] {
         let api = Api::launch_local(
             || {
-                let mut c = cmd(root.join(".venv/Scripts/python.exe"));
-                c.arg("-B").arg(&script).arg(&attempts).arg(mode);
+                let mut c = cmd(&server);
+                c.arg(&attempts).arg(mode);
                 c
             },
             Path::new("fake.gguf"),

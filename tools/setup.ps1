@@ -16,11 +16,8 @@ if (-not $Profile) {
 }
 $asrPlan = Get-InstallPlan -Root $asrRoot -Profile $Profile -Device $Device
 if ($PlanOnly) { $asrPlan | ConvertTo-Json -Depth 4; exit 0 }
-& (Join-Path $PSScriptRoot 'setup-inference.ps1') -Profile $Profile -Device $Device
+& (Join-Path $PSScriptRoot 'setup-inference.ps1') -Profile $Profile -Device $asrPlan.device
 $exe = Join-Path $asrRoot 'yingzi.exe'
-if (Test-Path -LiteralPath (Join-Path $asrRoot 'Cargo.toml')) {
-    & (Join-Path $PSScriptRoot 'build-native.ps1')
-}
 if (-not (Test-Path -LiteralPath $exe)) { throw '找不到 yingzi.exe。请重新解压程序或从源码构建。' }
 & (Join-Path $PSScriptRoot 'native-shortcut.ps1')
 & (Join-Path $PSScriptRoot 'register_project.ps1')

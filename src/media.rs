@@ -34,15 +34,10 @@ pub fn cmd(path: impl AsRef<std::ffi::OsStr>) -> Command {
 pub fn ff(root: &Path) -> Command {
     let mut exe = root.join("runtime-native/ffmpeg.exe");
     if !exe.is_file() {
-        exe = files(&root.join(".venv/Lib/site-packages/imageio_ffmpeg/binaries"))
-            .into_iter()
-            .find(|p| ext(p) == "exe" && name(p).starts_with("ffmpeg-"))
-            .or_else(|| {
-                crate::root()
-                    .ok()
-                    .map(|p| p.join("runtime-native/ffmpeg.exe"))
-                    .filter(|p| p.is_file())
-            })
+        exe = crate::root()
+            .ok()
+            .map(|p| p.join("runtime-native/ffmpeg.exe"))
+            .filter(|p| p.is_file())
             .unwrap_or_else(|| "ffmpeg.exe".into());
     }
     let mut c = cmd(exe);

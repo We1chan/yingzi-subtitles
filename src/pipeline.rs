@@ -97,9 +97,11 @@ pub fn identity(p: &Doc, root: &Path, config: &Value) -> Result<Value> {
             .to_string_lossy()
             .into_owned()
     };
-    Ok(
-        json!({"video":p.video,"size":m.len(),"mtime_ns":m.modified()?.duration_since(SystemTime::UNIX_EPOCH)?.as_nanos()as u64,"track":track(p),"language":p.options["language"],"context":text(&p.options,"context"),"asr_model":recog,"align_model":api::model_path(root,config,"align_model")}),
-    )
+    let mut key = json!({"video":p.video,"size":m.len(),"mtime_ns":m.modified()?.duration_since(SystemTime::UNIX_EPOCH)?.as_nanos()as u64,"track":track(p),"language":p.options["language"],"context":text(&p.options,"context"),"asr_model":recog,"align_model":api::model_path(root,config,"align_model")});
+    // Never combine partial results from an older inference engine with
+    // the current alignment, including when transcripts came from an API.
+    key["inference_backend"] = json!("native-v1");
+    Ok(key)
 }
 fn matches_source(d: &Doc, f: &Value) -> bool {
     if f["track"] != track(d) as u64 {
@@ -530,19 +532,19 @@ impl Runner {
                 .zip(&s.records)
                 .any(|(a, r)| a.is_none() && r.as_ref().is_some_and(|x| !x.text.trim().is_empty()));
         if needs_model {
+            crate::inference::ensure_ready(&self.root)?;
             ensure!(
-                self.root.join(".venv/Scripts/python.exe").is_file()
-                    && api::model_path(&self.root, &self.config, "align_model")
-                        .join("config.json")
-                        .is_file(),
-                "需要安装对齐模型和推理环境，请运行安装目录中的 setup-inference.cmd"
+                api::model_path(&self.root, &self.config, "align_model")
+                    .join("config.json")
+                    .is_file(),
+                "请先在模型管理中安装对齐模型"
             );
             if (!online || local_fallback)
                 && (s.spans.is_empty() || s.records.iter().any(Option::is_none))
             {
                 ensure!(
                     self.root.join("models/Qwen3-ASR-1.7B").is_dir(),
-                    "请先运行 setup-inference.cmd 安装本机识别模型"
+                    "请先在模型管理中安装本机识别模型"
                 );
             }
         }

@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 mod api;
+mod assets;
 mod demo;
 mod doc;
 mod formats;

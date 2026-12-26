@@ -4,48 +4,23 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 . (Join-Path $PSScriptRoot 'install_plan.ps1')
 $plan = Get-InstallPlan -Root $root -Profile $Profile -Device $Device
+if ($PlanOnly) { $plan | ConvertTo-Json -Depth 4; return }
 $plan | Format-List
-if ($PlanOnly) { return }
-if (-not $plan.device_available) { throw 'NVIDIA device not found. Try -Device cpu.' }
+if (!$plan.device_available) { throw 'No compatible CUDA build or GPU. Use -Device cpu.' }
 if ($plan.available_gb -lt $plan.required_free_gb) { throw 'Insufficient disk space.' }
-Push-Location -LiteralPath $root
-try {
-    $py = Join-Path $root '.venv\Scripts\python.exe'
-    $env:UV_CACHE_DIR = Join-Path $root '.cache\uv'
-    $env:PIP_CACHE_DIR = Join-Path $root '.cache\pip'
-    New-Item -ItemType Directory -Path '.cache' -Force | Out-Null
-    if (-not (Test-Path -LiteralPath $py)) {
-        if (Get-Command uv -ErrorAction SilentlyContinue) { uv venv --python 3.12 .venv }
-        elseif (Get-Command py -ErrorAction SilentlyContinue) { py -3.12 -m venv .venv }
-        else { throw 'Install Python 3.12 (with py launcher) or uv first.' }
-        if ($LASTEXITCODE) { throw 'Could not create .venv' }
-    }
-    & $py -c 'import sys; assert sys.version_info[:2] == (3,12)'
-    if ($LASTEXITCODE) { throw 'Python 3.12 is required.' }
-    & $py -m ensurepip --upgrade
-    if ($LASTEXITCODE) { throw 'ensurepip failed' }
-    & $py -m pip install @($plan.torch_packages) --index-url $plan.torch_index
-    if ($LASTEXITCODE) { throw 'PyTorch installation failed' }
-    Get-Content -LiteralPath requirements-lock.txt | Where-Object { $_ -notmatch '^(torch==|torchaudio==|imageio-ffmpeg)' } |
-        Set-Content -LiteralPath '.cache\inference-lock.txt' -Encoding ascii
-    & $py -m pip install -r .cache\inference-lock.txt --index-url https://pypi.org/simple
-    if ($LASTEXITCODE) { throw 'Inference dependencies failed' }
-    if ($plan.device -eq 'cuda') {
-        & $py -c 'import torch; assert torch.cuda.is_available()'
-        if ($LASTEXITCODE) { throw 'CUDA is unavailable. Check the driver or install with -Device cpu.' }
-    }
-    if (Test-Path -LiteralPath 'Cargo.toml') {
-        & $py -m pip install imageio-ffmpeg==0.6.0 --index-url https://pypi.org/simple
-        if ($LASTEXITCODE) { throw 'Cannot install FFmpeg for the native build.' }
-    }
-    & $py -m pip check
-    if ($LASTEXITCODE) { throw 'Dependency verification failed' }
-    & $py -B tools\download_assets.py @($plan.assets)
-    if ($LASTEXITCODE) { throw 'Model download failed' }
-    & "$PSScriptRoot\speaker-model.ps1"
-    & $py -B tools\configure_install.py --profile $Profile --device $plan.device
-    if ($LASTEXITCODE) { throw 'Could not save installation options.' }
-    Write-Host 'Local inference is ready.'
-} finally {
-    Pop-Location
+$exe = Join-Path $root 'yingzi.exe'
+if ((Test-Path -LiteralPath (Join-Path $root 'Cargo.toml')) -and (!(Test-Path -LiteralPath $exe) -or !(Test-Path -LiteralPath "$root\runtime-native\inference\yingzi-infer.exe"))) {
+    & "$PSScriptRoot\build-native.ps1" -Device $plan.device
 }
+if (!(Test-Path -LiteralPath $exe)) { throw 'Missing yingzi.exe. Extract or build the native application first.' }
+Write-Host "Installing local models. Existing completed models will be reused."
+$started = [datetime]::UtcNow
+$proc = Start-Process -FilePath $exe -WorkingDirectory $root -WindowStyle Hidden -PassThru -Wait -ArgumentList @('--install-models','--profile',$Profile,'--device',$plan.device)
+if ($proc.ExitCode -ne 0) {
+    $log = Join-Path ([IO.Path]::GetTempPath()) 'yingzi-startup.log'
+    if ((Test-Path -LiteralPath $log) -and (Get-Item -LiteralPath $log).LastWriteTimeUtc -ge $started.AddSeconds(-1)) {
+        throw (Get-Content -LiteralPath $log -Raw -Encoding utf8)
+    }
+    throw "Model installation failed ($($proc.ExitCode)). Close Yingzi before retrying."
+}
+Write-Host 'Local models are ready.'

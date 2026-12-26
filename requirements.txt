@@ -1,4 +1,0 @@
-qwen-asr==0.0.6
-imageio-ffmpeg==0.6.0
-silero-vad>=6,<7
-onnxruntime>=1.20,<2

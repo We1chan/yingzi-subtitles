@@ -14,6 +14,8 @@ fn real_models() -> Result<()> {
         json!({"device":"cpu","language":"Chinese","track":0,"bilingual":false}),
     )?;
     let r = Runner::new(root, Arc::new(|_, s| println!("{s}")))?;
+    let key = identity(&doc, root, &r.config)?;
+    assert_eq!(key["inference_backend"], "native-v1");
     r.generate(&mut doc, false, false)?;
     assert!(!doc.cues.is_empty());
     validate(&doc.cues)?;
@@ -428,6 +430,7 @@ fn local_benchmark() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let tmp = tempfile::tempdir()?;
     let zh = root.join("tests/fixtures/chinese.wav");
+    let ja = root.join("tests/fixtures/japanese-test.mp4");
     let repeat = tmp.path().join("repeat.wav");
     let mix = tmp.path().join("mix.wav");
     let media = std::env::var_os("YINGZI_BENCH_MEDIA").map(std::path::PathBuf::from);
@@ -443,6 +446,7 @@ fn local_benchmark() -> Result<()> {
     for name in jobs.split_whitespace() {
         let (path, language, expected) = match name {
             "short" => (&zh, "Chinese", Some(1)),
+            "ja" => (&ja, "Japanese", None),
             "repeat" => (&repeat, "Chinese", Some(12)),
             "mix" => (&mix, "", Some(8)),
             "media" => (
@@ -471,6 +475,18 @@ fn local_benchmark() -> Result<()> {
         let seconds = t.elapsed().as_secs_f64();
         validate(&doc.cues)?;
         let state = read_json(&doc.cache().join("state.json"))?;
+        if let Some(out) = std::env::var_os("YINGZI_BENCH_DUMP") {
+            let folder = std::path::PathBuf::from(out);
+            fs::create_dir_all(&folder)?;
+            fs::write(
+                folder.join(format!("{name}.json")),
+                serde_json::to_vec(&state)?,
+            )?;
+            fs::copy(
+                doc.work().join("original.srt"),
+                folder.join(format!("{name}.srt")),
+            )?;
+        }
         let spans = state["spans"].as_array().unwrap().len();
         if let Some(count) = expected {
             assert_eq!(spans, count);

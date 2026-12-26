@@ -1,5 +1,22 @@
 # 映字本机语音推理性能复测
 
+## 2026-12-27 · Rust / C++ 原生推理
+
+同一台 RTX 4080 Laptop 12 GB，使用相同模型、媒体、分段规则和导出流程。每轮新建一个推理进程，先处理两次短中文，再按表格顺序测其他样本。每次创建新工程，不复用识别或对齐记录，不翻译。计时从提取音频到原文字幕落盘，包含人声检测。第一行计入进程启动和权重加载。原生版直接映射现有 safetensors，使用 LibTorch 和 ONNX Runtime。
+
+| 样本 | Python 第一次 | Python 复测 | 原生版第一次 | 原生版复测 | 输出核对 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 中文 4.20 秒，首次 | 62.52 s | 50.31 s | 12.47 s | 15.44 s | 一致 |
+| 中文 4.20 秒，再次 | 2.13 s | 1.42 s | 1.17 s | 1.35 s | 一致 |
+| 中文 69.65 秒 | 7.72 s | 5.97 s | 3.57 s | 4.43 s | 一致 |
+| 中英 89.82 秒 | 5.60 s | 4.76 s | 4.12 s | 4.03 s | 一致 |
+| 英文 478.61 秒 | 52.57 s | 39.03 s | 32.22 s | 35.05 s | 32 个片段、1,264 个对齐单元和 149 条字幕一致 |
+| 日语 26.63 秒 | 3.16 s | 2.67 s | 2.19 s | 2.03 s | 识别文字相同，分词和时间戳不同 |
+
+[完整计时和输出 SHA-256](native-measurements.json)分别记录识别记录、时间对齐和 SRT 的哈希。两版在本轮中英文样本上三项都相同。日语版原生按字符处理得到 168 个对齐单元，Python 的 nagisa 分词得到 101 个，两者导出均为 8 条，时间轴有差异。此处核对的是后端一致性，没有人工标注的准确率数据。韩语尚未实测。
+
+本次系统负载和文件缓存未固定，Python 复测期间还有打包任务。此前同机 Python 的视频热启动均值为 34.80 秒，本次原生版两轮的均值为 33.64 秒。长视频稳定加速的幅度仍不确定，短样本的冷启动改善更明显。当前版本只提供原生推理，[构建和复测说明](native-inference.md)给出了复现步骤。表中的 Python 数据和下文的旧版实验作为历史对照保留。
+
 ## 2026-12-26 · CUDA Graph 解码
 
 在 RTX 4080 Laptop 12 GB 上，一段 **7 分 58.61 秒的真实英文解说视频**从提取音轨到导出 149 条字幕，模型已加载时平均从 **104.87 秒降到 34.80 秒**，约 **3.01 倍**。两次开启加速分别用时 34.57、35.04 秒，包含为这段视频首次录制 2 段一批的计算图。视频和模型都在本地，关闭翻译，未复用转写或对齐结果。
@@ -26,19 +43,7 @@
 - 修正版每轮视频共 16 个识别批次，15 批使用计算图，1 批保留原解码器。四轮共 28 个临时工程，按素材比对的识别记录、逐词时间戳及完整 SRT 的 SHA-256 全部一致。没有用人工标注评估识别错误率。
 - 四轮 PyTorch 张量峰值分别为 6028、6412、6028、6406 MiB，启用时平均增加 381 MiB。每 400 毫秒采样整卡占用，包含其他进程。详见[各轮记录和输出哈希](cuda-graph-measurements.json)。
 
-### 复测方式
-
-先在 PowerShell 中指定本地视频。以下命令只测该文件，无需中英文样例。若要复测上表顺序，准备下文的两份录音并将 `YINGZI_BENCH` 改为 `short repeat mix short repeat mix media`。
-
-```powershell
-$env:YINGZI_BENCH_MEDIA = (Resolve-Path '.\本地视频.mp4').Path
-$env:YINGZI_BENCH = 'media'
-$env:YINGZI_METRICS = '1'
-foreach ($mode in '0','1') {
-    $env:YINGZI_CUDA_GRAPH = $mode
-    cargo test --release --locked local_benchmark -- --ignored --nocapture --test-threads=1
-}
-```
+旧版的复测命令与环境变量仅适用于迁移前的版本（e6afe64）。当前版本请参照[原生推理复测说明](native-inference.md)。
 
 ## 2026-12-16 · 模型常驻和批量推理
 
@@ -87,16 +92,3 @@ foreach ($mode in '0','1') {
 - 运行日志记录到每批最多 4 段，两个优化版进程分别有 6 次预读命中，6 次在当前批识别时提交上一批对齐。这是任务调度记录，未用 GPU 分析器测量内核重叠时间。
 - 以 300 毫秒为间隔用 nvidia-smi 采样，原版两轮的整卡显存峰值为 8635、8574 MiB，优化版为 10236、10260 MiB。两轮平均峰值增加约 1.60 GiB，包含其他进程。优化版单进程 PyTorch 张量峰值为 6028、6181 MiB。显存紧张时会推迟并行对齐或缩小批次，单段仍显存不足可回退 CPU。低显存分支使用模拟故障测试。
 - [各轮耗时、文件哈希、批量及显存记录](inference-measurements.json) 中 before2、after1、after2、before3 对应上表四轮。每个优化版进程的后 3 条为同进程热测。
-
-### 在本机复测
-
-需要本项目的推理环境和两个音频样例 `tests/fixtures/chinese.wav`、`tests/fixtures/english.wav`。将英文重采样为单声道 16 kHz，中文重复 12 次，或中文和英文交替 4 轮，每个片段后接 1.6 秒静音。测试只写入临时工程。
-
-```powershell
-$env:YINGZI_METRICS='1'
-$env:YINGZI_CUDA_GRAPH='0'
-$env:YINGZI_BENCH='short repeat mix short repeat mix'
-cargo test --release --locked local_benchmark -- --ignored --nocapture --test-threads=1
-```
-
-可将 `YINGZI_BENCH` 设为 `repeat` 或 `mix`，每次启动一个测试进程单测模型首次载入。将 `YINGZI_BATCH_SIZE` 设为 `1` 且 `YINGZI_PIPELINE` 设为 `0` 可单独观察保留常驻模型、逐段推理时的耗时。这两个变量仅供诊断。
