@@ -52,7 +52,7 @@ pub fn ff(root: &Path) -> Command {
 pub fn audio_only(p: &Path) -> bool {
     matches!(
         ext(p).as_str(),
-        "mp3" | "wav" | "flac" | "m4a" | "ogg" | "opus" | "aac" | "wma" | "aiff" | "mka"
+        "mp3" | "wav" | "flac" | "m4a" | "ogg" | "opus" | "aac" | "wma" | "aif" | "aiff" | "mka"
     )
 }
 pub fn supported(p: &Path) -> bool {
@@ -71,6 +71,10 @@ pub fn supported(p: &Path) -> bool {
                 | "wmv"
                 | "mpeg"
                 | "mts"
+                | "m2ts"
+                | "ogv"
+                | "3gp"
+                | "3g2"
         )
 }
 #[derive(Default, Debug, Clone)]
@@ -79,6 +83,80 @@ pub struct Info {
     pub video: bool,
     pub tracks: usize,
     pub kbps: u32,
+    pub video_kbps: Option<u32>,
+    pub audio: Vec<(String, Option<u32>)>,
+}
+#[derive(Debug)]
+pub struct VideoPlan {
+    pub tracks: Vec<(usize, bool)>,
+    pub kbps: Option<u32>,
+    pub audio_kbps: Option<u32>,
+}
+impl Info {
+    pub fn plan(&self, opts: &serde_json::Value, track: usize) -> Result<VideoPlan> {
+        let mode = text(opts, "audio_mode");
+        let all = opts["audio_track"] == "all"
+            || opts["audio_track"].is_null() && flag(opts, "all_audio", true);
+        let index = number(opts, "audio_track", number(opts, "track", track as f64)) as usize;
+        let mut tracks = vec![];
+        let mut audio_kbps = Some(0u32);
+        if mode != "none" && !self.audio.is_empty() {
+            ensure!(
+                all || index < self.audio.len(),
+                "所选音轨不存在，请重新选择"
+            );
+            for (i, (codec, rate)) in self
+                .audio
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| all || *i == index)
+            {
+                let compatible = matches!(codec.as_str(), "aac" | "mp3" | "ac3" | "eac3" | "alac");
+                ensure!(
+                    mode != "copy" || compatible,
+                    "第 {} 音轨无法直接复制，请选择自动或 AAC",
+                    i + 1
+                );
+                let copy = mode != "aac" && compatible;
+                let rate = if copy {
+                    *rate
+                } else {
+                    Some(number(opts, "audio_bitrate", 128.).clamp(64., 320.) as u32)
+                };
+                audio_kbps = audio_kbps.zip(rate).map(|(a, b)| a.saturating_add(b));
+                tracks.push((i, copy));
+            }
+        }
+        let kbps = match text(opts, "rate_mode") {
+            "bitrate" => Some(number(opts, "video_bitrate", 4000.).clamp(1., 200000.) as u32),
+            "source" => {
+                let mut rate = self.video_kbps.unwrap_or_else(|| {
+                    self.kbps
+                        .saturating_sub(self.audio.iter().map(|(_, b)| b.unwrap_or(128)).sum())
+                });
+                if let Some(audio) = audio_kbps {
+                    rate =
+                        rate.min(((self.kbps as f64 * 0.98).round() as u32).saturating_sub(audio));
+                }
+                ensure!(
+                    rate > 0,
+                    "源文件码率不足以容纳所选音轨，请降低音频码率或选择恒定画质"
+                );
+                Some(rate)
+            }
+            _ => None,
+        };
+        Ok(VideoPlan {
+            tracks,
+            kbps,
+            audio_kbps,
+        })
+    }
+}
+impl VideoPlan {
+    pub fn estimate(&self, seconds: f64) -> Option<f64> {
+        Some((self.kbps? as f64 + self.audio_kbps? as f64) * seconds * 1.02 / 8000.)
+    }
 }
 pub fn probe(root: &Path, path: &Path) -> Result<Info> {
     let r = ff(root)
@@ -93,10 +171,28 @@ pub fn probe(root: &Path, path: &Path) -> Result<Info> {
             .and_then(|v| v.split(',').next())
             .context("无法读取媒体时长")?,
     )?;
-    let tracks = s
+    let bitrate = |line: &str| -> Option<u32> {
+        let (left, _) = line.split_once(" kb/s")?;
+        Some(left.split_whitespace().last()?.parse::<f64>().ok()?.round() as u32)
+    };
+    let audio = s
         .lines()
-        .filter(|l| l.contains("Stream #") && l.contains("Audio:"))
-        .count();
+        .filter(|l| l.contains("Stream #"))
+        .filter_map(|l| {
+            let codec = l
+                .split_once("Audio:")?
+                .1
+                .split_whitespace()
+                .next()?
+                .trim_end_matches(',');
+            Some((codec.to_string(), bitrate(l)))
+        })
+        .collect::<Vec<_>>();
+    let tracks = audio.len();
+    let video_kbps = s
+        .lines()
+        .find(|l| l.contains("Stream #") && l.contains("Video:") && !l.contains("attached pic"))
+        .and_then(bitrate);
     let video = !audio_only(path)
         && s.lines()
             .any(|l| l.contains("Stream #") && l.contains("Video:") && !l.contains("attached pic"));
@@ -105,6 +201,8 @@ pub fn probe(root: &Path, path: &Path) -> Result<Info> {
         duration,
         video,
         tracks,
+        audio,
+        video_kbps,
         kbps: (fs::metadata(path)?.len() as f64 * 0.008 / duration) as u32,
     })
 }
@@ -245,6 +343,7 @@ pub struct Export {
     pub mode: String,
     pub burn: bool,
     pub sidecar: bool,
+    pub clip: bool,
     pub track: usize,
 }
 pub fn encode(root: &Path, doc: &Doc, src: &Path, e: &Export, stop: &Stop) -> Result<()> {
@@ -278,13 +377,22 @@ pub fn encode(root: &Path, doc: &Doc, src: &Path, e: &Export, stop: &Stop) -> Re
     let dir = target.parent().context("请选择有效的输出文件夹")?;
     fs::create_dir_all(dir)?;
     let work = tempfile::tempdir_in(dir)?;
+    // Accurate cuts require re-encoding the chosen audio track even for AAC.
+    let slice = serde_json::json!({"audio_track":e.track,"audio_mode":"aac","audio_bitrate":192,"rate_mode":"quality","preset":"fast","crf":18,"encoder":"cpu"});
+    let opts = if e.clip {
+        &slice
+    } else {
+        &doc.options["video_export"]
+    };
+    let plan = video.then(|| info.plan(opts, e.track)).transpose()?;
+    let cropped =
+        e.burn && flag(opts, "crop_subtitles", false) && formats::can_crop(&clipped, &doc.options);
     if e.burn {
         ensure!(video, "只有 MP4 可以烧录字幕");
-        let ass = formats::render(&clipped, &e.mode, "ass", &doc.options)?;
+        let ass = formats::burn_script(&clipped, &e.mode, &doc.options, cropped)?;
         fs::write(work.path().join("caption.ass"), ass)?;
     }
     let temp = work.path().join(format!("output.{suffix}"));
-    let opts = &doc.options["video_export"];
     let hw = text(opts, "encoder") != "cpu";
     let encode_once = |gpu: bool| -> Result<()> {
         let mut c = ff(root);
@@ -312,7 +420,10 @@ pub fn encode(root: &Path, doc: &Doc, src: &Path, e: &Export, stop: &Stop) -> Re
                 "1080"=>filter+=",scale=w='min(iw,1920)':h='min(ih,1080)':force_original_aspect_ratio=decrease:force_divisible_by=2",
                 "720"=>filter+=",scale=w='min(iw,1280)':h='min(ih,720)':force_original_aspect_ratio=decrease:force_divisible_by=2",_=>{}
             }
-            if e.burn {
+            if cropped {
+                // Render only the lower strip. Both branches keep the same frame timestamps.
+                filter+=",split[base][lower];[lower]crop=iw:ceil(ih/4)*2:0:ih-oh,ass=caption.ass[layer];[base][layer]overlay=0:main_h-overlay_h";
+            } else if e.burn {
                 filter += ",ass=caption.ass";
             }
             let codec = match (gpu, text(opts, "codec") == "hevc") {
@@ -331,57 +442,78 @@ pub fn encode(root: &Path, doc: &Doc, src: &Path, e: &Export, stop: &Stop) -> Re
                 "-c:v",
                 codec,
                 "-preset",
-                if gpu { "p4" } else { "fast" },
+                match (gpu, text(opts, "preset")) {
+                    (true, "ultrafast") => "p1",
+                    (true, "fast") => "p3",
+                    (true, "slow") => "p6",
+                    (true, _) => "p4",
+                    (false, "ultrafast") => "ultrafast",
+                    (false, "slow") => "slow",
+                    (false, "fast") => "fast",
+                    _ => "medium",
+                },
             ]);
-            match text(opts, "rate_mode") {
-                "source" | "bitrate" => {
-                    let rate = if text(opts, "rate_mode") == "source" {
-                        info.kbps.saturating_sub(160).max(128)
-                    } else {
-                        number(opts, "video_bitrate", 4000.) as u32
-                    };
-                    c.args(["-b:v", &format!("{rate}k")]);
-                }
-                _ => {
-                    c.args([
-                        if gpu { "-cq" } else { "-crf" },
-                        &format!("{}", number(opts, "crf", 20.).clamp(10., 40.)),
-                    ]);
-                }
+            let plan = plan.as_ref().unwrap();
+            if let Some(rate) = plan.kbps {
+                c.args(["-b:v", &format!("{rate}k")]);
+            } else {
+                c.args([
+                    if gpu { "-cq" } else { "-crf" },
+                    &format!("{}", number(opts, "crf", 23.).clamp(10., 40.)),
+                ]);
             }
-        }
-        if !video || info.tracks > 0 && text(opts, "audio_mode") != "none" {
-            let all = video && text(opts, "audio_track") == "all";
-            let audio_map = if all {
-                "0:a".to_owned()
-            } else {
-                format!("0:a:{}", e.track)
-            };
-            c.args(["-map", &audio_map]);
-            if video && text(opts, "audio_mode") == "copy" {
-                c.args(["-c:a", "copy"]);
-            } else {
-                c.args(["-af", "aresample=async=1:first_pts=0,apad"]);
-                match suffix.as_str() {
-                    "mp3" => {
-                        c.args(["-c:a", "libmp3lame", "-q:a", "2"]);
-                    }
-                    "wav" => {
-                        c.args(["-c:a", "pcm_s16le"]);
-                    }
-                    "flac" => {
-                        c.args(["-c:a", "flac"]);
-                    }
-                    _ => {
+            for (out, (i, copy)) in plan.tracks.iter().enumerate() {
+                c.args([
+                    "-map",
+                    &format!("0:a:{i}"),
+                    &format!("-c:a:{out}"),
+                    if *copy { "copy" } else { "aac" },
+                ]);
+                if !copy {
+                    if e.clip {
                         c.args([
-                            "-c:a",
-                            "aac",
-                            "-b:a",
-                            &format!("{}k", number(opts, "audio_bitrate", 192.).clamp(64., 320.)),
+                            &format!("-filter:a:{out}"),
+                            "aresample=async=1:first_pts=0,apad",
                         ]);
                     }
+                    c.args([
+                        &format!("-b:a:{out}"),
+                        &format!(
+                            "{}k",
+                            number(opts, "audio_bitrate", 128.).clamp(64., 320.) as u32
+                        ),
+                    ]);
+                    let rate = number(opts, "sample_rate", 0.) as u32;
+                    let channels = number(opts, "channels", 0.) as u32;
+                    if matches!(rate, 44100 | 48000) {
+                        c.args([format!("-ar:a:{out}"), rate.to_string()]);
+                    }
+                    if matches!(channels, 1 | 2) {
+                        c.args([format!("-ac:a:{out}"), channels.to_string()]);
+                    }
                 }
             }
+            if plan.tracks.is_empty() {
+                c.arg("-an");
+            }
+        } else {
+            c.args([
+                "-map",
+                &format!("0:a:{}", e.track),
+                "-af",
+                "aresample=async=1:first_pts=0,apad",
+            ]);
+            match suffix.as_str() {
+                "mp3" => c.args(["-c:a", "libmp3lame", "-q:a", "2"]),
+                "wav" => c.args(["-c:a", "pcm_s16le"]),
+                "flac" => c.args(["-c:a", "flac"]),
+                _ => c.args([
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    &format!("{}k", number(opts, "audio_bitrate", 192.).clamp(64., 320.)),
+                ]),
+            };
         }
         if video || suffix == "m4a" {
             c.args(["-movflags", "+faststart"]);
@@ -410,6 +542,94 @@ pub fn encode(root: &Path, doc: &Doc, src: &Path, e: &Export, stop: &Stop) -> Re
 
 const W: usize = 768;
 const H: usize = 432;
+// The lightweight egui overlay is immediate during playback/dragging. Render
+// a paused caption once with the same font selection and ASS layout as export.
+#[derive(Default)]
+pub struct CaptionPreview {
+    key: String,
+    changed: Option<Instant>,
+    pending: Option<mpsc::Receiver<(String, Option<egui::ColorImage>)>>,
+    image: Option<egui::TextureHandle>,
+}
+impl CaptionPreview {
+    pub fn draw(
+        &mut self,
+        root: &Path,
+        ctx: &egui::Context,
+        script: String,
+    ) -> Option<egui::TextureId> {
+        if script != self.key {
+            self.key = script;
+            self.changed = Some(Instant::now());
+            self.image = None;
+        }
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok((key, frame)) => {
+                    if key == self.key {
+                        self.image = frame.map(|image| {
+                            ctx.load_texture("caption", image, egui::TextureOptions::LINEAR)
+                        });
+                    }
+                    self.pending = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
+                Err(mpsc::TryRecvError::Empty) => return None,
+            }
+        }
+        if let Some(since) = self.changed {
+            if since.elapsed() < Duration::from_millis(150) {
+                ctx.request_repaint_after(Duration::from_millis(160));
+                return None;
+            }
+            self.changed = None;
+            let (tx, rx) = mpsc::channel();
+            self.pending = Some(rx);
+            let root = root.to_owned();
+            let code = self.key.clone();
+            let ctx = ctx.clone();
+            thread::spawn(move || {
+                let img = caption_frame(&root, &code).ok();
+                let _ = tx.send((code, img));
+                ctx.request_repaint();
+            });
+        }
+        self.image.as_ref().map(|t| t.id())
+    }
+}
+pub fn caption_frame(root: &Path, script: &str) -> Result<egui::ColorImage> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("caption.ass"), script)?;
+    let output = ff(root)
+        .current_dir(dir.path())
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black@0:s=1280x720:r=1,format=rgba",
+            "-vf",
+            "ass=caption.ass:alpha=1",
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-",
+        ])
+        .output()?;
+    ensure!(
+        output.status.success() && output.stdout.len() == 1280 * 720 * 4,
+        "字幕预览渲染失败"
+    );
+    Ok(egui::ColorImage::from_rgba_premultiplied(
+        [1280, 720],
+        &output.stdout,
+    ))
+}
+
 pub struct Player {
     pub at: f64,
     pub speed: f32,
@@ -421,6 +641,7 @@ pub struct Player {
     pub root: PathBuf,
     pub track: usize,
     pub texture: Option<egui::TextureHandle>,
+    pub caption: CaptionPreview,
     frames: Option<mpsc::Receiver<(f64, Vec<u8>)>>,
     future: Option<(f64, Vec<u8>)>,
     stop: Stop,
@@ -442,6 +663,7 @@ impl Player {
             root: root.into(),
             track: 0,
             texture: None,
+            caption: CaptionPreview::default(),
             frames: None,
             future: None,
             stop: stop_flag(),

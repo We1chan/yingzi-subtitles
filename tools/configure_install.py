@@ -1,11 +1,11 @@
 """Persist first-run installation choices without replacing existing API preferences or secrets."""
 import argparse
 import json
-import sys
+import os
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
 
 
 def configure(path, profile, device):
@@ -18,8 +18,14 @@ def configure(path, profile, device):
     data['installation_profile'] = profile
     data['installation_device'] = device
     data.setdefault('translation_backend', 'online' if profile == 'online' else 'local')
-    from app.subtitles import atomic_write
-    atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        temp = Path(f.name)
+    try:
+        temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 if __name__ == '__main__':

@@ -217,7 +217,24 @@ fn generation(u: &mut Ui, v: &mut Value) {
         }
     });
 }
-fn video_opts(u: &mut Ui, v: &mut Value) {
+fn video_opts(u: &mut Ui, v: &mut Value, info: &Info, track: usize) {
+    if !v.is_object() {
+        *v = json!({});
+    }
+    if v["rate_mode"].is_null() {
+        v["rate_mode"] = json!(if v["crf"].is_null() {
+            "source"
+        } else {
+            "quality"
+        });
+    }
+    if v["audio_track"].is_null() {
+        v["audio_track"] = if flag(v, "all_audio", true) {
+            json!("all")
+        } else {
+            json!(number(v, "track", track as f64) as usize)
+        };
+    }
     choose(
         u,
         v,
@@ -258,7 +275,7 @@ fn video_opts(u: &mut Ui, v: &mut Value) {
         num(u, v, "video_bitrate", "视频 kbps", 4000., 1.0..=200000., 1.);
     }
     if text(v, "rate_mode") == "quality" {
-        num(u, v, "crf", "CRF / CQ", 20., 10.0..=40., 1.);
+        num(u, v, "crf", "CRF / CQ", 23., 10.0..=40., 1.);
     }
     choose(
         u,
@@ -266,16 +283,103 @@ fn video_opts(u: &mut Ui, v: &mut Value) {
         "audio_mode",
         "音频",
         &[
-            ("auto", "自动转 AAC"),
+            ("auto", "自动兼容"),
             ("copy", "复制音轨"),
             ("aac", "AAC"),
             ("none", "无音频"),
         ],
     );
-    num(u, v, "audio_bitrate", "音频 kbps", 192., 64.0..=320., 1.);
-    let mut all = text(v, "audio_track") == "all";
-    if u.checkbox(&mut all, "保留全部音轨").changed() {
-        v["audio_track"] = if all { json!("all") } else { json!(0) };
+    choose(
+        u,
+        v,
+        "preset",
+        "编码速度",
+        &[
+            ("medium", "均衡"),
+            ("ultrafast", "最快"),
+            ("fast", "快速"),
+            ("slow", "精细"),
+        ],
+    );
+    check_box(
+        u,
+        v,
+        "crop_subtitles",
+        "局部合成字幕（适合底部短字幕）",
+        false,
+    );
+    if text(v, "audio_mode") != "none" {
+        let mut items = vec![("all".to_string(), "保留全部音轨".to_string())];
+        items.extend(
+            info.audio
+                .iter()
+                .enumerate()
+                .map(|(i, (codec, _))| (i.to_string(), format!("音轨 {} · {}", i + 1, codec))),
+        );
+        let selected = items.iter().find(|(id, _)| {
+            v["audio_track"] == id.as_str()
+                || v["audio_track"]
+                    .as_u64()
+                    .is_some_and(|n| n.to_string() == *id)
+        });
+        ComboBox::from_id_salt("video_audio_track")
+            .width(u.available_width())
+            .selected_text(selected.map(|x| x.1.as_str()).unwrap_or("重新选择音轨"))
+            .show_ui(u, |u| {
+                for (id, label) in &items {
+                    if u.selectable_label(selected.is_some_and(|x| &x.0 == id), label)
+                        .clicked()
+                    {
+                        v["audio_track"] = id.parse::<usize>().map_or(json!("all"), |i| json!(i));
+                    }
+                }
+            });
+        if text(v, "audio_mode") != "copy" {
+            num(u, v, "audio_bitrate", "AAC kbps", 128., 64.0..=320., 1.);
+            for (key, label, values) in [
+                (
+                    "sample_rate",
+                    "AAC 采样率",
+                    [(0, "跟随源音频"), (44100, "44.1 kHz"), (48000, "48 kHz")],
+                ),
+                (
+                    "channels",
+                    "AAC 声道",
+                    [(0, "跟随源音频"), (1, "单声道"), (2, "立体声")],
+                ),
+            ] {
+                let n = number(v, key, 0.) as i32;
+                u.horizontal(|u| {
+                    u.label(label);
+                    right(u, |u| {
+                        ComboBox::from_id_salt(key)
+                            .width(133.)
+                            .selected_text(values.iter().find(|x| x.0 == n).unwrap_or(&values[0]).1)
+                            .show_ui(u, |u| {
+                                for (i, t) in values {
+                                    if u.selectable_label(i == n, t).clicked() {
+                                        v[key] = json!(i);
+                                    }
+                                }
+                            });
+                    });
+                });
+            }
+            hint(u, "自动模式会复制兼容音轨，仅对其他音轨应用 AAC 参数。");
+        }
+    }
+    match info.plan(v, track) {
+        Ok(plan) => hint(
+            u,
+            if let Some(mb) = plan.estimate(info.duration) {
+                format!("视频 {} kbps · 预计 {:.1} MB", plan.kbps.unwrap(), mb)
+            } else {
+                "输出体积取决于画面和音轨".to_string()
+            },
+        ),
+        Err(e) => {
+            u.colored_label(WARN, e.to_string());
+        }
     }
 }
 impl Studio {
@@ -361,7 +465,7 @@ impl Studio {
             "重译所选" | "重译所选 · 发送文本" => self.start(Action::Translate(rows)),
             "AI 校对原文" | "AI 校对 · 发送文本" => self.start(Action::Proof(rows)),
             "合并" => self.merge(),
-            "在播放头拆分" => self.split(),
+            "拆分字幕" => self.begin_split(),
             "切换校对标记" => self.review(false),
             _ => Ok(()),
         }
@@ -384,7 +488,7 @@ impl Studio {
                 "AI 校对原文"
             },
             "合并",
-            "在播放头拆分",
+            "拆分字幕",
             "切换校对标记",
         ] {
             if u.button(label).clicked() {
@@ -465,7 +569,7 @@ impl Studio {
         u.separator();
         title(u, "所选字幕");
         u.horizontal_wrapped(|u| {
-            for label in ["修改字幕", "合并", "在播放头拆分", "切换校对标记"] {
+            for label in ["修改字幕", "合并", "拆分字幕", "切换校对标记"] {
                 if u.button(label).clicked() {
                     self.attempt(|s| s.selected_action(label));
                 }
@@ -609,8 +713,19 @@ impl Studio {
                             1.,
                         );
                         color_picker(u, style, "background_color", "底板颜色");
+                        num(u, style, "padding", "底板内边距", 10., 0.0..=40., 1.);
+                        num(u, style, "radius", "底板圆角", 8., 0.0..=40., 1.);
                     }
                     _ => {
+                        num(u, style, "line_spacing", "行间距", 5., 0.0..=40., 1.);
+                        u.horizontal(|u| {
+                            for (t, y) in [("顶部", 15), ("居中", 55), ("底部", 95)] {
+                                if u.button(t).clicked() {
+                                    style["x"] = json!(50);
+                                    style["y"] = json!(y);
+                                }
+                            }
+                        });
                         num(u, style, "x", "水平中心 %", 50., 0.0..=100., 0.1);
                         num(u, style, "y", "底边 %", 95., 0.0..=100., 0.1);
                         num(u, style, "rotation", "旋转角度", 0., -180.0..=180., 1.);
@@ -703,6 +818,7 @@ impl Studio {
                         let mut t = text(&self.opts, k).to_owned();
                         if u.add(
                             TextEdit::multiline(&mut t)
+                                .char_limit(6000)
                                 .hint_text(h)
                                 .desired_rows(3)
                                 .desired_width(f32::INFINITY),
@@ -792,7 +908,9 @@ impl Studio {
             });
         });
         let ready = self.root.join(".venv/Scripts/python.exe").is_file()
-            && self.root.join("models/Qwen3-ForcedAligner-0.6B").is_dir()
+            && api::model_path(&self.root, &self.settings, "align_model")
+                .join("config.json")
+                .is_file()
             && (self.opts["recognition_backend"] == "online"
                 || self.root.join("models/Qwen3-ASR-1.7B").is_dir());
         hint(
@@ -887,7 +1005,12 @@ impl Studio {
                         self.attempt(Self::save_video);
                     }
                     if disclosure(u, "更多导出设置") {
-                        video_opts(u, &mut self.opts["video_export"]);
+                        video_opts(
+                            u,
+                            &mut self.opts["video_export"],
+                            &self.player.info,
+                            self.player.track,
+                        );
                     }
                 }
                 if u.add_sized([u.available_width(), 32.], quiet("调整字幕样式 →"))
@@ -932,6 +1055,7 @@ impl Studio {
         if let Some(path) = choose_target(&dir, &format!("{}-带字幕", name(&p.path)), "mp4") {
             ensure!(ext(&path) == "mp4", "请选择 MP4 文件");
             let export = Export {
+                clip: false,
                 target: path,
                 start: 0.,
                 end: self.player.info.duration,
@@ -970,6 +1094,7 @@ impl Studio {
             formats::export(p, &p.cues, &self.mode, &f)?;
             self.info(format!("已导出 {}", f.display()));
             self.last_output = Some(f);
+            self.edited();
         }
         Ok(())
     }
@@ -1026,7 +1151,7 @@ impl Studio {
         u.horizontal(|u| {
             title(u, "服务设置");
             right(u, |u| {
-                if primary(u, "保存设置") {
+                if primary(u, "保存设置") && !self.busy() {
                     self.attempt(|s| {
                         if s.root.join("settings.json").exists() {
                             ensure!(
@@ -1034,7 +1159,18 @@ impl Studio {
                                 "原配置损坏，未覆盖"
                             );
                         }
+                        let old = api::settings(&s.root)?;
                         api::save(&s.root, &mut s.settings, &mut s.keys)?;
+                        for k in ["translation_backend", "recognition_backend"] {
+                            if old[k] != s.settings[k] {
+                                s.opts[k] = s.settings[k].clone();
+                                s.queue_opts[k] = s.settings[k].clone();
+                                s.edited();
+                            }
+                        }
+                        if old["align_model"] != s.settings["align_model"] {
+                            s.engine.release();
+                        }
                         s.info("已保存设置，密钥已由当前 Windows 用户加密");
                         Ok(())
                     });
@@ -1043,6 +1179,11 @@ impl Studio {
         });
         hint(u,"密钥绑定到接口地址。留空沿用同地址已保存的密钥。识别与翻译共用接口时，可只填写翻译密钥。");
         ScrollArea::vertical().show(u,|u|{
+            u.add_enabled_ui(!self.busy(),|u|{
+            u.horizontal_wrapped(|u|{
+                choose(u,&mut self.settings,"recognition_backend","识别方式",&[("local","本机识别"),("online","在线识别")]);
+            });
+            choose(u,&mut self.settings,"translation_backend","翻译方式",&[("local","本机翻译"),("online","在线翻译")]);
             u.columns(2,|cols|{for (i,k) in [ASR,LLM].into_iter().enumerate(){
                 box_frame().show(&mut cols[i],|u|{
                     u.set_width(u.available_width());u.push_id(k,|u|{
@@ -1054,9 +1195,14 @@ impl Studio {
                         u.label("API 密钥");
                         u.add(TextEdit::singleline(&mut self.keys[i]).password(true).hint_text(if key_present{"已保存 · 留空保留"}else{"输入密钥"}).desired_width(f32::INFINITY));
                         let v=&mut self.settings[k];
-                        num(u,v,"timeout","超时（秒）",120.,5.0..=600.,1.);num(u,v,"concurrency","并发数",2.,1.0..=if i==0{8.}else{4.},1.);
-                        num(u,v,"requests_per_minute","每分钟请求数，0 表示不限",60.,0.0..=600.,1.);
+                        num(u,v,"timeout","超时（秒）",120.,5.0..=600.,1.);num(u,v,"concurrency","并发数",if i==0{4.}else{2.},1.0..=if i==0{8.}else{4.},1.);
+                        num(u,v,"requests_per_minute","每分钟请求数，0 表示不限",if i==0{0.}else{60.},0.0..=600.,1.);
                         if i==1{
+                            if u.button("填入 OpenAI 预设").on_hover_text("保留已输入的密钥，可修改模型 ID").clicked(){
+                                *v=json!({"base_url":"https://api.openai.com/v1","model":"gpt-6.1-terra","response_format":"json_schema","token_parameter":"max_completion_tokens","max_tokens":8192,"reasoning_effort":"low","thinking_mode":"auto","batch_size":10,"concurrency":4,"requests_per_minute":120,"timeout":number(v,"timeout",120.)});
+                            }
+                            choose(u,v,"thinking_mode","思考模式",&[("auto","服务默认"),("enabled","开启"),("disabled","关闭")]);
+                            choose(u,v,"token_parameter","输出上限参数",&[("auto","自动"),("max_tokens","max_tokens"),("max_completion_tokens","max_completion_tokens")]);
                             num(u,v,"batch_size","每批字幕条数",10.,1.0..=20.,1.);
                             num(u,v,"max_tokens","最大输出 Token",4096.,256.0..=32768.,1.);
                             choose(u,v,"response_format","JSON 输出方式",&[("auto","自动兼容"),("json_object","JSON Object"),("json_schema","JSON Schema"),("prompt","提示词")]);
@@ -1064,6 +1210,16 @@ impl Studio {
                         }else{
                             hint(u,"只发送语音片段及识别提示。时间轴和人声检测在本机完成。");
                         }
+                        u.horizontal_wrapped(|u|{
+                            if u.button(if i==0{"测试识别连接"}else{"测试翻译"}).clicked(){
+                                self.attempt(|s|s.service(Some(k),vec![]));
+                            }
+                            if key_present && u.button("清除密钥").on_hover_text("保存设置后生效").clicked(){
+                                self.keys[i].clear();
+                                self.settings.as_object_mut().unwrap().remove(&format!("{k}_secret"));
+                            }
+                        });
+                        hint(u,if i==0{"测试发送 1 秒静音，可能产生费用。"}else{"测试发送固定英文短句，可能产生费用。"});
                     });
                 });
             }});
@@ -1078,14 +1234,39 @@ impl Studio {
             });
             box_frame().show(u,|u|{
                 u.set_width(u.available_width());title(u,"本机模型");
-                u.horizontal_wrapped(|u|{for (path,n)in [("Qwen3-ASR-1.7B","语音识别"),("Qwen3-ForcedAligner-0.6B","时间对齐"),("speaker.onnx","说话人"),("Qwen3-4B-Instruct-2507-Q4_K_M.gguf","本机翻译")]{
-                    let ready=self.root.join("models").join(path).exists();tag(u,format!("{n}  {}",if ready{"已安装"}else{"未安装"}),!ready);
-                }});
+                hint(u,"模型目录留空时使用默认路径。选择后请保存设置。");
+                let mut missing=vec![];
+                for (k,label,asset) in [("asr_model","语音识别","asr"),("align_model","时间对齐","align"),("translation_model","本机翻译","translate")]{
+                    let path=api::model_path(&self.root,&self.settings,k);
+                    let file=k=="translation_model";
+                    let ready=if file{path.is_file()}else{path.join("config.json").is_file()};
+                    if !ready && (k=="align_model"||k=="asr_model"&&self.settings["recognition_backend"]!="online"||file&&self.settings["translation_backend"]!="online"){missing.push(asset);}
+                    u.push_id(k,|u|{u.horizontal_wrapped(|u|{
+                        tag(u,format!("{label}  {}",if ready{"可用"}else{"缺失"}),!ready);
+                        if k!="asr_model"{
+                            if u.button(if file{"选择 GGUF…"}else{"选择目录…"}).clicked(){
+                                let dlg=rfd::FileDialog::new().set_directory(self.root.join("models"));
+                                if let Some(new)=if file{dlg.add_filter("GGUF",&["gguf"]).pick_file()}else{dlg.pick_folder()}{
+                                    self.settings[k]=json!(new);
+                                }
+                            }
+                            if u.button("默认路径").clicked(){self.settings[k]=json!("");}
+                        }
+                        hint(u,path.display().to_string());
+                    });});
+                }
+                if self.settings["translation_backend"]!="online" && !self.root.join("runtime/llama-cuda/llama-server.exe").is_file(){missing.push("runtime");}
+                if self.root.join("models/speaker.onnx").is_file(){tag(u,"说话人模型  可用",false);}
+                else if u.button("下载说话人模型").clicked(){self.attempt(|s|s.service(None,vec!["speaker"]));}
                 u.horizontal_wrapped(|u|{
+                    if !missing.is_empty() && u.button(format!("下载缺少的默认组件（{}）",missing.join("、"))).on_hover_text("下载到默认目录，如需切换路径，请点击默认路径并保存").clicked(){
+                        self.attempt(|s|s.service(None,missing));
+                    }
                     if u.button("打开模型目录").clicked(){open_folder(&self.root.join("models"));}
                     if self.active.is_none() && self.engine.resident() && u.button("释放推理内存").clicked(){self.engine.release();}
                 });
-                hint(u,"模型按显存余量加载，空闲 3 分钟自动释放。可运行 setup-inference.cmd 补齐模型。");
+                hint(u,"模型按显存余量加载，空闲 3 分钟自动释放。首次使用可运行 setup-inference.cmd 安装推理环境。");
+            });
             });
         });
     }
@@ -1197,6 +1378,8 @@ impl Studio {
                 "试听选区"
             })
             .clicked()
+                || (!u.ctx().wants_keyboard_input()
+                    && u.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)))
             {
                 if self.player.playing {
                     self.player.pause();
@@ -1263,6 +1446,7 @@ impl Studio {
                 if let Some(target) = choose_target(&dir, &title, &s.format) {
                     ensure!(ext(&target) == s.format, "扩展名与选择的格式不匹配");
                     let e = Export {
+                        clip: true,
                         target,
                         start: s.clip[0],
                         end: s.clip[1],
@@ -1282,6 +1466,7 @@ impl Studio {
         let which = self.dialog.clone();
         let name_title = match which {
             Dialog::Diff => "检查修改",
+            Dialog::Split => "拆分字幕",
             Dialog::Clip => "快速切片",
             Dialog::Replace => "查找替换",
             Dialog::History => "历史版本",
@@ -1305,21 +1490,51 @@ impl Studio {
             u.horizontal(|u|{title(u,name_title);right(u,|u|if u.button("关闭").clicked(){self.dialog=Dialog::Closed;});});u.separator();
             match which{
                 Dialog::Clip=>self.clip_ui(u),
+                Dialog::Split=>{
+                    let q=self.cues()[self.row].clone();
+                    let n=q.text.chars().count();
+                    hint(u,"拖动滑块或点击文字选择断点。拆分后需要重新翻译这两条。");
+                    let mut original=q.text.clone();
+                    let resp=TextEdit::singleline(&mut original).desired_width(f32::INFINITY).show(u);
+                    if resp.response.clicked() {
+                        if let Some(range)=resp.cursor_range {self.split_pos=range.primary.ccursor.index.clamp(1,n-1);}
+                    }
+                    u.add(Slider::new(&mut self.split_pos,1..=n-1).text("断点位置"));
+                    u.horizontal(|u|{
+                        u.label("断点时间");
+                        u.add(DragValue::new(&mut self.split_at).speed(0.01).fixed_decimals(3).suffix(" 秒").range(q.start+0.05..=q.end-0.05));
+                        hint(u,stamp(self.split_at));
+                    });
+                    let (a,b)=q.text.split_at(q.text.char_indices().nth(self.split_pos).unwrap().0);
+                    u.label(a.trim());u.separator();u.label(b.trim());
+                    if wide(u,"确认拆分"){self.attempt(Self::split);}
+                }
                 Dialog::Diff=>{
                     let change=Change::make(self.cues(),&self.pending);
-                    hint(u,format!("{} 条 → {} 条    ·    确认前不会更改工程，应用后可撤销",self.cues().len(),self.pending.len()));
+                    if let Some(saved)=&self.historical {
+                        let current=self.doc.as_ref().unwrap();
+                        let count=|different:fn(&Cue,&Cue)->bool| current.cues.iter().zip(&saved.cues).filter(|(a,b)|different(a,b)).count();
+                        u.label(format!("{} 条 → {} 条    文字变更 {}    时间变更 {}    校对标记变更 {}",current.cues.len(),saved.cues.len(),
+                            count(|a,b|a.text!=b.text||a.translation!=b.translation||a.translation_error!=b.translation_error),
+                            count(|a,b|a.start!=b.start||a.end!=b.end),count(|a,b|a.reviewed!=b.reviewed)));
+                        hint(u,format!("工程设置{}    媒体路径{}    播放位置 {}",if saved.options==current.options{"相同"}else{"有变化"},if saved.video==current.video{"相同"}else{"有变化"},stamp(number(&saved.editor,"position_ms",0.)/1000.)));
+                    } else {hint(u,format!("{} 条 → {} 条    ·    确认前不会更改工程，应用后可撤销",self.cues().len(),self.pending.len()));}
                     let n=change.old.len().max(change.new.len());
                     ScrollArea::vertical().max_height(385.).show_rows(u,68.,n,|u,rows|{
                         for j in rows{
                             u.columns(2,|cols|{for (k,v) in [&change.old,&change.new].iter().enumerate(){
                                 if let Some(q)=v.get(j){
-                                    let t=format!("{} – {}   {}",stamp(q.start),stamp(q.end),q.speaker);
+                                    let t=format!("{} – {}   {}  {}",stamp(q.start),stamp(q.end),q.speaker,if q.reviewed{"已校对"}else{""});
                                     hint(&mut cols[k],t);cols[k].add(Label::new(RichText::new(q.body("bilingual").replace('\n',"  /  ")).color(if k==0{DIM}else{TEAL})).truncate()).on_hover_text(q.body("bilingual"));
                                 }
                             }});u.separator();
                         }
                     });
-                    if wide(u,"应用修改并保存历史版本"){self.attempt(Self::confirm);}
+                    if self.historical.is_some(){
+                        hint(u,"完整恢复会先备份当前工程。媒体和缓存只恢复引用。");
+                        if wide(u,"恢复完整工程"){self.attempt(Self::restore_history);}
+                        if self.cues()!=self.pending && u.button("仅恢复字幕，保留当前设置").clicked(){self.attempt(Self::confirm);}
+                    }else if wide(u,"应用修改并保存历史版本"){self.attempt(Self::confirm);}
                 }
                 Dialog::Replace=>{
                     u.add(TextEdit::singleline(&mut self.replace[0]).hint_text("查找文字或正则表达式").desired_width(f32::INFINITY));
@@ -1339,11 +1554,11 @@ impl Studio {
                         if let Ok(meta)=read_json(&path.with_extension("json")){
                             let t=chrono::DateTime::from_timestamp(number(&meta,"created",0.) as i64,0).unwrap_or_default().with_timezone(&chrono::Local);
                             u.horizontal(|u|{u.label(format!("{}    {}    {} 条",t.format("%Y-%m-%d %H:%M:%S"),text(&meta,"reason"),meta["cue_count"]));
-                                right(u,|u|{if u.button("预览字幕").clicked(){load=Some(path.clone());}});});
+                                right(u,|u|{if u.button("比较与恢复").clicked(){load=Some(path.clone());}});});
                         }
                     }});
-                    hint(u,"从历史版本恢复字幕，保留当前媒体和设置。");
-                    if let Some(path)=load{self.attempt(|s|s.propose(Doc::load(&path)?.cues));}
+                    hint(u,"可恢复完整工程，也可仅恢复字幕。");
+                    if let Some(path)=load{self.attempt(|s|s.compare_history(&path));}
                 }
                 Dialog::Cache=>{
                     if self.cache_files.is_empty(){hint(u,"当前工程没有缓存。");}

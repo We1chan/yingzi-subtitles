@@ -1,12 +1,28 @@
+﻿param([switch]$UpgradeOnly)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
+$exe = Join-Path $root 'yingzi.exe'
+if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Build yingzi.exe first.' }
 $desktop = [Environment]::GetFolderPath('Desktop')
-$path = Join-Path $desktop (([string][char]0x6620)+[char]0x5b57+' Rust.lnk')
-if (-not (Test-Path -LiteralPath $path)) {
-    $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut($path)
-    $shortcut.TargetPath = Join-Path $root 'yingzi.exe'
-    $shortcut.WorkingDirectory = $root
-    $shortcut.IconLocation = (Join-Path $root 'runtime\yingzi.ico') + ',0'
-    $shortcut.Save()
-}
+$shell = New-Object -ComObject WScript.Shell
+$path = Join-Path $desktop '映字 - 双语字幕.lnk'
+if (Test-Path -LiteralPath $path) {
+    $current = $shell.CreateShortcut($path)
+    $old = $current.TargetPath -eq (Join-Path $root '.venv\Scripts\pythonw.exe') -and
+        $current.Arguments.Trim('"') -eq (Join-Path $root 'main.py')
+    if (-not $old -and $current.TargetPath -ne $exe) {
+        if ($UpgradeOnly) { return }
+        $path = Join-Path $desktop '映字.lnk'
+        if ((Test-Path -LiteralPath $path) -and $shell.CreateShortcut($path).TargetPath -ne $exe) {
+            throw 'The existing shortcut belongs to another installation.'
+        }
+    }
+} elseif ($UpgradeOnly) { return }
+$shortcut = $shell.CreateShortcut($path)
+$shortcut.TargetPath = $exe
+$shortcut.Arguments = ''
+$shortcut.WorkingDirectory = $root
+$shortcut.IconLocation = $exe + ',0'
+$shortcut.Description = '映字 · 字幕工作台'
+$shortcut.Save()
+Write-Output $path

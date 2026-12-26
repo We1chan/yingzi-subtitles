@@ -27,6 +27,7 @@ pub enum Page {
 pub enum Dialog {
     Closed,
     Diff,
+    Split,
     Replace,
     History,
     Cache,
@@ -89,10 +90,12 @@ pub enum Action {
 }
 pub enum Response {
     Progress(f32, String),
+    Partial(Vec<Cue>),
     Done(Result<Outcome>),
 }
 pub enum Outcome {
     Reload,
+    Notice(String),
     Preview(Vec<Cue>),
     Created(String),
     Prepared(PathBuf),
@@ -154,6 +157,10 @@ pub struct Studio {
     pub advance: bool,
     pub log: VecDeque<String>,
     pub pending: Vec<Cue>,
+    pub historical: Option<Doc>,
+    pub split_at: f64,
+    pub split_pos: usize,
+    pub inbox_check: Instant,
     pub message: String,
     pub error: bool,
     pub last_usage: Usage,
@@ -187,10 +194,11 @@ pub struct Studio {
     pub temporary: Option<tempfile::TempDir>,
 }
 fn initial(v: &Value) -> Value {
-    json!({"language":"","track":0,"segmentation_mode":"smart","max_chars":30,"device":"auto",
+    let bilingual = matches!(text(v, "installation_profile"), "online" | "local");
+    json!({"language":"","track":0,"segmentation_mode":"smart","max_chars":30,"device":if text(v,"installation_device")=="cpu"{"cpu"}else{"auto"},
         "translation_backend":if text(v,"translation_backend")=="online"{"online"}else{"local"},
         "recognition_backend":if text(v,"recognition_backend")=="online"{"online"}else{"local"},
-        "context":"","bilingual":false,"export_mode":"original","subtitle_style":{},"video_export":{"rate_mode":"source","encoder":"auto","codec":"h264","resolution":"original"}})
+        "context":"","bilingual":bilingual,"export_mode":if bilingual{"bilingual"}else{"original"},"subtitle_style":{},"video_export":{"rate_mode":"source","encoder":"auto","codec":"h264","resolution":"original"}})
 }
 impl Studio {
     pub fn new(root: PathBuf) -> Self {
@@ -244,6 +252,10 @@ impl Studio {
             advance: false,
             log: VecDeque::new(),
             pending: vec![],
+            historical: None,
+            split_at: 0.,
+            split_pos: 0,
+            inbox_check: Instant::now(),
             error: err.is_some(),
             message: err.unwrap_or_else(|| "准备就绪".into()),
             active: None,
@@ -432,6 +444,10 @@ impl Studio {
         p.editor["preview_collapsed"] = json!(self.collapsed);
         p.editor["position_ms"] = json!(ms(self.player.at));
         p.editor["selected_rows"] = json!(self.selected);
+        p.editor["current_row"] = json!(self.row);
+        if let Some(path) = &self.last_output {
+            p.editor["last_export_target"] = json!(path);
+        }
         p.editor["step"] = json!(self.tab);
         p.editor["search"] = json!(self.query);
         p.editor["quality_filter"] = json!(self.filter);
@@ -487,14 +503,10 @@ impl Studio {
         ensure!(self.active.is_none(), "请等当前任务结束");
         self.flush()?;
         match ext(path).as_str() {
-            "yingziproj" => {
-                let p = Doc::load(path)?;
-                let p = if path.parent().and_then(Path::parent) == Some(&self.root.join("projects"))
-                {
-                    p
-                } else {
-                    p.clone_to(&self.root, &name(path))?
-                };
+            "yingziproj" | "json"
+                if ext(path) == "yingziproj" || crate::maintenance::legacy(path) =>
+            {
+                let p = Doc::adopt(&self.root, path)?;
                 self.open(p)
             }
             "srt" => {
@@ -502,6 +514,7 @@ impl Studio {
                 let media = self.doc.as_ref().context("请先导入媒体")?.video.clone();
                 ensure!(!media.as_os_str().is_empty(), "请先导入媒体，再导入 SRT");
                 let mut p = Doc::create(&self.root, &media, self.opts.clone())?;
+                p.options["language"] = json!(cues[0].language);
                 p.cues = cues;
                 p.status = "edited".into();
                 p.options["export_mode"] = json!("original");
@@ -547,6 +560,14 @@ impl Studio {
         for (k, v) in d.options.as_object().unwrap() {
             self.opts[k] = v.clone();
         }
+        if d.options["segmentation_mode"].is_null() && d.options["max_chars"].is_number() {
+            self.opts["segmentation_mode"] = json!("fixed");
+        }
+        for key in ["video_export", "subtitle_style", "speaker_colors"] {
+            if !self.opts[key].is_object() {
+                self.opts[key] = json!({});
+            }
+        }
         self.mode = text(&self.opts, "export_mode").to_owned();
         if !["original", "translated", "bilingual"].contains(&self.mode.as_str()) {
             self.mode = "original".into();
@@ -567,7 +588,11 @@ impl Studio {
         self.selected.clear();
         self.wave.clear();
         self.draft = None;
-        self.last_output = None;
+        self.last_output = d.editor["last_export_target"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from);
+        self.historical = None;
         self.loop_cue = false;
         self.filter = (number(&d.editor, "quality_filter", 0.) as usize).min(4);
         self.query = text(&d.editor, "search").into();
@@ -579,8 +604,20 @@ impl Studio {
         } else {
             (number(&d.editor, "step", 1.) as usize).min(2)
         };
-        self.row = (d.editor["selected_rows"][0].as_u64().unwrap_or(0) as usize)
-            .min(d.cues.len().saturating_sub(1));
+        if let Some(rows) = d.editor["selected_rows"].as_array() {
+            self.selected.extend(
+                rows.iter()
+                    .filter_map(Value::as_u64)
+                    .map(|n| n as usize)
+                    .filter(|&n| n < d.cues.len()),
+            );
+        }
+        self.row = (d.editor["current_row"]
+            .as_u64()
+            .map(|n| n as usize)
+            .or_else(|| self.selected.first().copied())
+            .unwrap_or(0))
+        .min(d.cues.len().saturating_sub(1));
         self.anchor = self.row;
         if !d.cues.is_empty() {
             self.selected.insert(self.row);
@@ -620,7 +657,7 @@ impl Studio {
                 let include = match self.filter {
                     1 => c.pending(),
                     2 => !c
-                        .issue(i.checked_sub(1).and_then(|j| self.cues().get(j)))
+                        .issues(i.checked_sub(1).and_then(|j| self.cues().get(j)))
                         .is_empty(),
                     3 => !c.reviewed,
                     4 => c.reviewed,
@@ -717,7 +754,13 @@ impl Studio {
         Ok(())
     }
     fn after_edit(&mut self) {
-        self.row = self.row.min(self.cues().len().saturating_sub(1));
+        let n = self.cues().len();
+        self.row = self.row.min(n.saturating_sub(1));
+        self.anchor = self.anchor.min(n.saturating_sub(1));
+        self.selected.retain(|&i| i < n);
+        if n > 0 && self.selected.is_empty() {
+            self.selected.insert(self.row);
+        }
         self.draft = None;
         self.refilter();
         self.waveform();
@@ -829,31 +872,47 @@ impl Studio {
         self.select(i, false, false, true);
         Ok(())
     }
+    pub fn begin_split(&mut self) -> Result<()> {
+        self.finish_draft()?;
+        ensure!(self.selected.len() == 1, "请选择一条字幕");
+        let q = self.cues().get(self.row).context("请选择字幕")?;
+        let n = q.text.chars().count();
+        ensure!(n > 1 && q.end - q.start > 0.1, "这条字幕过短，无法拆分");
+        let t = if self.player.at >= q.start + 0.05 && self.player.at <= q.end - 0.05 {
+            self.player.at
+        } else {
+            (q.start + q.end) / 2.
+        };
+        self.split_pos =
+            (((t - q.start) / (q.end - q.start) * n as f64).round() as usize).clamp(1, n - 1);
+        self.split_at = sec(ms(t));
+        self.dialog = Dialog::Split;
+        Ok(())
+    }
     pub fn split(&mut self) -> Result<()> {
         let mut c = self.cues().to_vec();
         let i = self.row;
         let q = c.get_mut(i).context("请选择一条字幕")?;
-        let t = sec(ms(self.player.at));
-        ensure!(t > q.start && t < q.end, "请将播放头移到字幕内的拆分位置");
-        let count = q.text.chars().count();
-        ensure!(count > 1, "原文太短，无法拆分");
-        let approx = ((t - q.start) / (q.end - q.start) * count as f64).round() as usize;
+        let t = sec(ms(self.split_at));
+        ensure!(
+            ms(t) >= ms(q.start) + 50 && ms(t) <= ms(q.end) - 50,
+            "断点两边必须各保留至少 50 毫秒"
+        );
         let cut = q
             .text
             .char_indices()
-            .enumerate()
-            .filter(|(k, (_, c))| *k > 0 && (!q.language.eq("English") || c.is_whitespace()))
-            .min_by_key(|(k, _)| k.abs_diff(approx))
-            .context("没有可拆分的位置")?
-            .1
-             .0;
+            .nth(self.split_pos)
+            .context("请选择文字断点")?
+            .0;
         let mut next = q.clone();
         next.start = t;
         next.set_source(q.text[cut..].trim().into());
         q.end = t;
         q.set_source(q.text[..cut].trim().into());
         c.insert(i + 1, next);
-        self.apply(c)
+        self.apply(c)?;
+        self.dialog = Dialog::Closed;
+        Ok(())
     }
     pub fn propose(&mut self, c: Vec<Cue>) -> Result<()> {
         validate(&c)?;
@@ -862,8 +921,28 @@ impl Studio {
             self.info("没有需要修改的字幕");
             return Ok(());
         }
+        self.historical = None;
         self.pending = c;
         self.dialog = Dialog::Diff;
+        Ok(())
+    }
+    pub fn compare_history(&mut self, path: &Path) -> Result<()> {
+        self.flush()?;
+        let d = self.doc.as_ref().context("无工程")?.history_entry(path)?;
+        self.pending = d.cues.clone();
+        self.historical = Some(d);
+        self.dialog = Dialog::Diff;
+        Ok(())
+    }
+    pub fn restore_history(&mut self) -> Result<()> {
+        self.flush()?;
+        let d = self.historical.as_ref().context("未选择版本")?;
+        let current = self.doc.as_ref().context("无工程")?;
+        ensure!(current.path == d.path, "当前工程已变更");
+        current.snapshot("恢复历史版本前")?;
+        d.save()?;
+        self.open(d.clone())?;
+        self.info("已恢复完整工程，原状态可从历史版本找回");
         Ok(())
     }
     pub fn confirm(&mut self) -> Result<()> {
@@ -881,6 +960,81 @@ impl Studio {
     }
     pub fn busy(&self) -> bool {
         self.active.is_some()
+    }
+    pub fn service(&mut self, test: Option<&'static str>, assets: Vec<&'static str>) -> Result<()> {
+        ensure!(!self.busy() && !self.running, "请等待当前任务结束");
+        let cfg = if test.is_some() {
+            api::prepared(&self.settings, &self.keys)?
+        } else {
+            json!({})
+        };
+        let root = self.root.clone();
+        let (tx, rx) = mpsc::channel();
+        let stop = stop_flag();
+        let usage = Arc::new(Mutex::new(Usage::default()));
+        self.active = Some(Active {
+            rx,
+            stop: stop.clone(),
+            usage: usage.clone(),
+            since: Instant::now(),
+            progress: 0.,
+            message: if test.is_some() {
+                "正在测试服务".into()
+            } else {
+                "正在下载本机组件".into()
+            },
+            batch: None,
+            writes: false,
+        });
+        thread::spawn(move || {
+            let run = || -> Result<Outcome> {
+                if let Some(kind) = test {
+                    return Ok(Outcome::Notice(api::test_service(
+                        &cfg, kind, usage, &stop,
+                    )?));
+                }
+                ensure!(!assets.is_empty(), "所选组件已安装");
+                let python = root.join(".venv/Scripts/python.exe");
+                ensure!(
+                    python.is_file(),
+                    "请先运行 setup-inference.cmd 安装推理环境"
+                );
+                for (i, asset) in assets.iter().enumerate() {
+                    check(&stop)?;
+                    let _ = tx.send(Response::Progress(
+                        i as f32 / assets.len() as f32,
+                        format!("下载 {asset}  ·  第 {} / {} 项", i + 1, assets.len()),
+                    ));
+                    let mut command = if *asset == "speaker" {
+                        let mut c = cmd("powershell.exe");
+                        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                            .arg(root.join("tools/speaker-model.ps1"));
+                        c
+                    } else {
+                        let mut c = cmd(&python);
+                        c.args(["-B", "-u"])
+                            .arg(root.join("tools/download_assets.py"))
+                            .arg(asset);
+                        c
+                    };
+                    let mut child = Process(command.current_dir(&root).spawn()?);
+                    loop {
+                        check(&stop)?;
+                        if let Some(code) = child.0.try_wait()? {
+                            ensure!(
+                                code.success(),
+                                "组件 {asset} 下载失败，请检查网络和剩余空间"
+                            );
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(150));
+                    }
+                }
+                Ok(Outcome::Notice("本机组件下载完成".into()))
+            };
+            let _ = tx.send(Response::Done(run()));
+        });
+        Ok(())
     }
     pub fn start(&mut self, action: Action) -> Result<()> {
         ensure!(!self.busy() && !self.running, "请等当前任务结束");
@@ -902,6 +1056,12 @@ impl Studio {
         )?;
         r.engine = self.engine.clone();
         let writes = matches!(action, Action::Generate(..) | Action::Translate(..));
+        if batch.is_none() && writes {
+            let sender = tx.clone();
+            r.preview = Some(Arc::new(move |cues| {
+                let _ = sender.send(Response::Partial(cues));
+            }));
+        }
         self.active = Some(Active {
             rx,
             stop: r.stop.clone(),
@@ -914,6 +1074,7 @@ impl Studio {
         });
         let format = self.batch_format.clone();
         thread::spawn(move || {
+            let started = Instant::now();
             let result = (|| -> Result<Outcome> {
                 match action {
                     Action::Generate(resume, local) => {
@@ -934,6 +1095,7 @@ impl Studio {
                                         &p,
                                         &p.video,
                                         &Export {
+                                            clip: false,
                                             target,
                                             start: 0.,
                                             end: info.duration,
@@ -964,7 +1126,7 @@ impl Studio {
                     }
                     Action::Proof(ids) => {
                         r.translate(&mut p, &ids, true)?;
-                        Ok(Outcome::Preview(p.cues))
+                        Ok(Outcome::Preview(std::mem::take(&mut p.cues)))
                     }
                     Action::Asr(ids, online) => Ok(Outcome::Preview(r.rerun(&p, &ids, online)?)),
                     Action::Speakers(n) => Ok(Outcome::Preview(r.speakers(&p, n)?)),
@@ -977,6 +1139,14 @@ impl Studio {
                     Action::Prepare => Ok(Outcome::Prepared(cache_copy(&r.root, &p, &r.stop)?)),
                 }
             })();
+            if writes {
+                let _ = api::summarize(
+                    &p,
+                    started.elapsed(),
+                    result.is_ok(),
+                    &r.usage.lock().unwrap(),
+                );
+            }
             let _ = tx.send(Response::Done(result));
         });
         Ok(())
@@ -1019,6 +1189,35 @@ impl Studio {
         self.launch(p, Action::Generate(resume, false), Some(i))
     }
     pub fn tick(&mut self, ctx: &eframe::egui::Context) -> Result<()> {
+        if !self.preview {
+            ctx.request_repaint_after(Duration::from_millis(550));
+            if self.inbox_check.elapsed() >= Duration::from_millis(500)
+                && !self.busy()
+                && self.dialog == Dialog::Closed
+            {
+                self.inbox_check = Instant::now();
+                if let Some(f) = files(&self.root.join("projects/.open"))
+                    .into_iter()
+                    .find(|p| {
+                        ext(p) == "json"
+                            && name(p).len() == 12
+                            && name(p).bytes().all(|b| b.is_ascii_hexdigit())
+                            && !p.is_symlink()
+                    })
+                {
+                    let data = read_json(&f);
+                    fs::remove_file(&f)?;
+                    let paths: Vec<PathBuf> = serde_json::from_value(data?)?;
+                    ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
+                    if paths.len() == 1 {
+                        self.import(&paths[0])?;
+                    } else if !paths.is_empty() {
+                        self.enqueue(paths);
+                    }
+                }
+            }
+        }
         if self.active.is_none() && self.engine.resident() {
             ctx.request_repaint_after(Duration::from_secs(10));
         }
@@ -1041,9 +1240,13 @@ impl Studio {
         if self.busy() || self.dirty.is_some() || self.save_task.is_some() || self.running {
             ctx.request_repaint_after(Duration::from_millis(90));
         }
+        let mut partial = None;
         if let Some(a) = &mut self.active {
             loop {
                 match a.rx.try_recv() {
+                    Ok(Response::Partial(rows)) => {
+                        partial = Some(rows);
+                    }
                     Ok(Response::Progress(n, m)) => {
                         a.progress = n;
                         a.message = m;
@@ -1075,6 +1278,7 @@ impl Studio {
                             }
                         }
                         match result? {
+                            Outcome::Notice(t) => self.info(t),
                             Outcome::Reload => self.info(
                                 if self
                                     .doc
@@ -1090,6 +1294,9 @@ impl Studio {
                             Outcome::Created(path) => {
                                 self.last_output = Some(path.clone().into());
                                 self.info(format!("已导出 {path}"));
+                                if self.temporary.is_none() {
+                                    self.edited();
+                                }
                             }
                             Outcome::Prepared(path) => {
                                 self.audio = Some(path);
@@ -1100,6 +1307,13 @@ impl Studio {
                         break;
                     }
                 }
+            }
+        }
+        if self.active.is_some() {
+            if let (Some(rows), Some(d)) = (partial, &mut self.doc) {
+                d.cues = rows;
+                self.row = self.row.min(d.cues.len().saturating_sub(1));
+                self.refilter();
             }
         }
         if self.active.is_none() && self.running {

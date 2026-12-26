@@ -27,18 +27,19 @@ try {
         # Explicit allowlist. No models, user configuration, logs, projects or exports.
         foreach ($file in @('yingzi.exe','runtime-native\ffmpeg.exe','RUST.md','setup-inference.cmd',
            'tools\inference.py','tools\cuda_decode.py','tools\setup-inference.ps1','tools\download_assets.py','tools\install_plan.ps1',
-           'tools\fetch.ps1','tools\speaker-model.ps1','tools\native-shortcut.ps1')) {
+           'tools\fetch.ps1','tools\speaker-model.ps1','tools\native-shortcut.ps1',
+           'tools\configure_install.py','tools\register_project.ps1','tools\setup.ps1','setup.cmd')) {
             Copy-Item -LiteralPath $file -Destination (Join-Path $stage $file)
         }
         Copy-Item -LiteralPath 'docs\yingzi.ico' -Destination "$stage\runtime\yingzi.ico"
-        Get-Content -LiteralPath requirements-lock.txt | Where-Object { $_ -notmatch '^(PySide6|shiboken6|pytest|imageio-ffmpeg)' } |
+        Get-Content -LiteralPath requirements-lock.txt | Where-Object { $_ -notmatch '^imageio-ffmpeg' } |
             Set-Content -LiteralPath "$stage\requirements-lock.txt" -Encoding ascii
         & '.\runtime-native\ffmpeg.exe' -hide_banner -L | Set-Content -LiteralPath "$stage\runtime-native\FFmpeg-license.txt" -Encoding utf8
         $notice = '.venv\Lib\site-packages\imageio_ffmpeg-0.6.0.dist-info\LICENSE'
         if (Test-Path -LiteralPath $notice) { Copy-Item -LiteralPath $notice -Destination "$stage\runtime-native\imageio-ffmpeg-license.txt" }
         $zip = Join-Path $root "dist\$base.zip"
         $env:YINGZI_PAYLOAD = $zip
-        tar.exe -a -cf $zip -C $stage yingzi.exe runtime-native runtime tools requirements-lock.txt setup-inference.cmd RUST.md
+        tar.exe -a -cf $zip -C $stage yingzi.exe runtime-native runtime tools requirements-lock.txt setup-inference.cmd setup.cmd RUST.md
         if ($LASTEXITCODE) { throw 'Could not create portable ZIP' }
         rustc --edition=2021 -C opt-level=s -C strip=symbols tools\installer.rs -o "dist\$base-Setup.exe"
         if ($LASTEXITCODE) { throw 'Could not build installer' }

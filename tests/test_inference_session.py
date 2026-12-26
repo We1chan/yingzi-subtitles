@@ -24,6 +24,19 @@ class SessionTests(unittest.TestCase):
         self.session.parallel = True
         self.addCleanup(self.session.pool.shutdown)
 
+    def test_switching_alignment_directory_invalidates_only_aligner(self):
+        s = self.session
+        self.load.side_effect = lambda *args: args
+        request = {"kind": "align", "device": "cpu", "rows": []}
+        with patch.object(inf, "read_batch", return_value=[]), patch.object(s, "infer", return_value=[]):
+            s.dispatch(request)
+            s.dispatch(dict(request, align_model="custom"))
+            self.assertEqual(s.models["align"][1], ("align", "cpu", "custom"))
+            s.dispatch(dict(request, align_model="custom"))
+            self.assertEqual(self.load.call_count, 2)
+            s.dispatch(request)
+            self.assertEqual(s.models["align"][1], ("align", "cpu"))
+
     def test_warm_reuse_and_explicit_cpu(self):
         s = self.session
         s.ensure("asr")

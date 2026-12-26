@@ -178,31 +178,40 @@ impl Cue {
             format!("{a}\n{b}")
         }
     }
-    pub fn issue(&self, prev: Option<&Cue>) -> &'static str {
+    pub fn issues(&self, prev: Option<&Cue>) -> Vec<&'static str> {
+        let mut issues = vec![];
+        if !self.translation_error.is_empty() {
+            issues.push("待重试");
+        } else if self.pending() {
+            issues.push("待翻译");
+        }
         let t = self.end - self.start;
-        let b = if self.translation.is_empty() {
+        let en = self.translation.is_empty() && self.language == "English";
+        let len = if self.translation.is_empty() {
             &self.text
         } else {
             &self.translation
-        };
-        let en = self.translation.is_empty() && self.language == "English";
-        if !self.translation_error.is_empty() {
-            "待重试"
-        } else if t < 0.7 {
-            "过短"
-        } else if t > 8. {
-            "过长"
-        } else if b.chars().count() as f64 > t * if en { 25. } else { 15. } {
-            "过快"
-        } else if b.chars().count() > if en { 112 } else { 44 } {
-            "行过长"
-        } else if !self.translation.is_empty()
+        }
+        .chars()
+        .count();
+        if t < 0.7 {
+            issues.push("过短");
+        }
+        if t > 7. {
+            issues.push("过长");
+        }
+        if len as f64 > t * if en { 25. } else { 15. } {
+            issues.push("过快");
+        }
+        if len > if en { 112 } else { 44 } {
+            issues.push("行过长");
+        }
+        if !self.translation.is_empty()
             && prev.is_some_and(|p| p.translation == self.translation && p.text != self.text)
         {
-            "重复译文"
-        } else {
-            ""
+            issues.push("重复译文");
         }
+        issues
     }
 }
 pub fn validate(c: &[Cue]) -> Result<()> {
@@ -266,7 +275,10 @@ impl Doc {
     }
     pub fn load(path: &Path) -> Result<Self> {
         ensure!(ext(path) == "yingziproj", "请选择映字工程");
-        let mut p: Self = serde_json::from_value(read_json(path)?)?;
+        Self::decode(path, read_json(path)?)
+    }
+    pub(crate) fn decode(path: &Path, data: Value) -> Result<Self> {
+        let mut p: Self = serde_json::from_value(data)?;
         ensure!(
             p.version == 1 && p.options.is_object() && p.editor.is_object(),
             "工程版本或设置无效"
@@ -291,6 +303,58 @@ impl Doc {
         }
         Ok(p)
     }
+    pub fn history_entry(&self, path: &Path) -> Result<Self> {
+        ensure!(
+            self.versions().iter().any(|p| p == path) && !path.is_symlink(),
+            "请选择当前工程的历史版本"
+        );
+        // Resolve media relative to the project, not the snapshot subdirectory.
+        Self::decode(&self.path, read_json(path)?)
+    }
+    pub fn adopt(root: &Path, source: &Path) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        let mut p = if crate::maintenance::legacy(source) {
+            Self::decode(source, read_json(source)?)?
+        } else {
+            Self::load(source)?
+        };
+        let canonical = source.canonicalize()?;
+        let paths = library(root, false);
+        if let Some(path) = paths
+            .iter()
+            .find(|f| f.canonicalize().ok().as_ref() == Some(&canonical))
+        {
+            p.path = path.clone();
+            return Ok(p);
+        }
+        let digest = format!("{:x}", Sha256::digest(fs::read(source)?));
+        for path in paths {
+            if let Ok(meta) = read_json(&path.with_file_name(".project-meta.json")) {
+                if text(&meta, "imported_hash") == digest
+                    && Path::new(text(&meta, "imported_from"))
+                        .canonicalize()
+                        .ok()
+                        .as_ref()
+                        == Some(&canonical)
+                {
+                    if let Ok(existing) = Self::load(&path) {
+                        return Ok(existing);
+                    }
+                }
+            }
+        }
+        let title = if crate::maintenance::legacy(source) {
+            name(&source.with_extension(""))
+        } else {
+            name(source)
+        };
+        let d = p.clone_to(root, &title)?;
+        write_json(
+            &d.folder().join(".project-meta.json"),
+            &json!({"imported_from":std::path::absolute(source)?,"imported_hash":digest}),
+        )?;
+        Ok(d)
+    }
     pub fn folder(&self) -> &Path {
         self.path.parent().unwrap()
     }
@@ -298,6 +362,9 @@ impl Doc {
         // Never use an external workspace from an imported document as a write destination.
         if let Some(w) = self.extra.get("workspace_relative").and_then(Value::as_str) {
             let p = Path::new(w);
+            if p == Path::new(".") && self.folder().join(".pipeline").is_dir() {
+                return self.folder().into();
+            }
             if p.starts_with("work")
                 && p.components()
                     .all(|c| matches!(c, std::path::Component::Normal(_)))
@@ -340,7 +407,13 @@ impl Doc {
             }
         }
         p["workspace"] = json!(self.work());
-        p["workspace_relative"] = json!(self.work().strip_prefix(self.folder())?);
+        let work = self.work();
+        let relative = work.strip_prefix(self.folder())?;
+        p["workspace_relative"] = if relative.as_os_str().is_empty() {
+            json!(".")
+        } else {
+            json!(relative)
+        };
         let speakers: BTreeMap<String, &str> = self
             .cues
             .iter()
@@ -366,6 +439,20 @@ impl Doc {
         let now = chrono::Utc::now().timestamp_micros();
         let file = dir.join(format!("{now:020}_{}.yingziproj", id()));
         let data = fs::read(&self.path)?;
+        if reason == "自动保存前" {
+            if let Some(old) = self.versions().first().and_then(|p| read_json(p).ok()) {
+                let mut a = old;
+                let mut b = read_json(&self.path)?;
+                for d in [&mut a, &mut b] {
+                    if let Some(m) = d.as_object_mut() {
+                        m.remove("editor");
+                    }
+                }
+                if a == b {
+                    return Ok(());
+                }
+            }
+        }
         atomic(&file, &data)?;
         write_json(
             &file.with_extension("json"),
@@ -399,25 +486,61 @@ impl Doc {
         v
     }
     pub fn clone_to(&self, root: &Path, title: &str) -> Result<Self> {
-        let mut other = Self::create(root, &self.video, self.options.clone())?;
-        let folder = other.folder().to_path_buf();
-        let path = folder.join(format!("{}.yingziproj", safe(title)));
-        if other.path != path {
-            fs::rename(&other.path, &path)?;
-            other.path = path;
+        let base = root.join("projects");
+        fs::create_dir_all(&base)?;
+        let tmp = tempfile::Builder::new()
+            .prefix(".import-")
+            .tempdir_in(&base)?;
+        let title = safe(title);
+        let folder = base.join(format!(
+            "{}_{}",
+            title.chars().take(48).collect::<String>(),
+            id()
+        ));
+        let mut other = self.clone();
+        other.path = folder.join(format!("{title}.yingziproj"));
+        for k in ["workspace_relative", "workspace", "video_relative"] {
+            other.extra.remove(k);
         }
-        other.editor = self.editor.clone();
-        other.cues = self.cues.clone();
-        other.status = self.status.clone();
-        let target = other.cache();
-        fs::create_dir_all(&target)?;
-        for file in ["audio.wav", "state.json", "segments.sqlite3"] {
-            let src = self.cache().join(file);
-            if src.is_file() && !src.is_symlink() {
-                fs::copy(src, target.join(file))?;
+        let work = self.work();
+        let dest = tmp.path().join("work");
+        // Copy only known files below the source project, never follow a directory junction.
+        fn copy_file(from: &Path, to: &Path, base: &Path) -> Result<()> {
+            if from.is_file() {
+                ensure!(
+                    !from.is_symlink() && from.canonicalize()?.starts_with(base.canonicalize()?),
+                    "工程缓存路径越界"
+                );
+                fs::create_dir_all(to.parent().unwrap())?;
+                fs::copy(from, to)?;
             }
+            Ok(())
         }
-        other.save()?;
+        for file in ["audio.wav", "state.json", "segments.sqlite3"] {
+            let file = Path::new(".pipeline").join(file);
+            copy_file(&work.join(&file), &dest.join(file), self.folder())?;
+        }
+        for file in [
+            "recognition.json",
+            "original.srt",
+            "translated.srt",
+            "bilingual.srt",
+            "bilingual.vtt",
+            "run.log",
+            "api-diagnostics.jsonl",
+        ] {
+            copy_file(&work.join(file), &dest.join(file), self.folder())?;
+        }
+        copy_file(
+            &self.folder().join("cover.jpg"),
+            &tmp.path().join("cover.jpg"),
+            self.folder(),
+        )?;
+        atomic(
+            &tmp.path().join(other.path.file_name().unwrap()),
+            &other.encoded()?,
+        )?;
+        fs::rename(tmp.path(), &folder)?;
         Ok(other)
     }
 }
@@ -458,9 +581,21 @@ pub fn trash(root: &Path, path: &Path, restore: bool) -> Result<()> {
                     bail!("该目录包含多个工程")
                 }
                 if let Ok(d) = Doc::load(&p) {
+                    let inside = |p: &Path| {
+                        p.starts_with(folder)
+                            || p.canonicalize().ok().is_some_and(|q| {
+                                folder.canonicalize().is_ok_and(|f| q.starts_with(f))
+                            })
+                    };
                     ensure!(
-                        !d.video.starts_with(folder),
-                        "另一个工程仍引用此文件夹的媒体"
+                        !inside(&d.video)
+                            && !inside(&d.work())
+                            && !d
+                                .extra
+                                .get("workspace")
+                                .and_then(Value::as_str)
+                                .is_some_and(|v| inside(Path::new(v))),
+                        "另一个工程仍引用此文件夹的媒体或缓存"
                     );
                 }
             }
@@ -470,6 +605,5 @@ pub fn trash(root: &Path, path: &Path, restore: bool) -> Result<()> {
     fs::create_dir_all(&dir)?;
     let target = dir.join(folder.file_name().unwrap());
     ensure!(!target.exists(), "已有同名目录");
-    fs::rename(folder, &target)?;
-    Ok(())
+    crate::maintenance::relocate(folder, &target)
 }

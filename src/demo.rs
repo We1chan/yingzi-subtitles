@@ -1,4 +1,4 @@
-//! The same sample text and media as tools/preview_ui.py and tools/preview_projects.py.
+//! Self-contained sample projects for native UI previews.
 //! No user projects, API keys or existing model installations are opened.
 use crate::{
     doc::{Cue, Doc},

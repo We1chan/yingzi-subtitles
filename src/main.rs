@@ -4,6 +4,7 @@ mod demo;
 mod doc;
 mod formats;
 mod inference;
+mod maintenance;
 mod media;
 mod panels;
 mod pipeline;
@@ -107,8 +108,25 @@ fn run() -> Result<()> {
         .truncate(false)
         .write(true)
         .open(root.join("projects/.rust.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&lock)
-        .map_err(|_| anyhow::anyhow!("映字已启动，请在正在运行的窗口中打开文件。"))?;
+    let inbox = root.join("projects/.open");
+    fs::create_dir_all(&inbox)?;
+    if let Err(e) = fs2::FileExt::try_lock_exclusive(&lock) {
+        if maintenance::is_command(&args) {
+            anyhow::bail!("请先关闭映字再运行工程维护命令");
+        }
+        if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() {
+            return Err(e.into());
+        }
+        let paths = args
+            .iter()
+            .map(std::path::absolute)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        doc::write_json(&inbox.join(format!("{}.json", doc::id())), &paths)?;
+        return Ok(());
+    }
+    if maintenance::is_command(&args) {
+        return maintenance::run(&root, &args);
+    }
     let mut s = Studio::new(root);
     if preview {
         s.temporary = temp;
@@ -163,7 +181,9 @@ fn main() {
             std::env::temp_dir().join("yingzi-startup.log"),
             format!("{err:#}"),
         );
-        if !std::env::args_os().any(|s| s == "--preview") {
+        if !std::env::args_os().any(|s| s == "--preview")
+            && !maintenance::is_command(&std::env::args_os().skip(1).collect::<Vec<_>>())
+        {
             rfd::MessageDialog::new()
                 .set_title("映字")
                 .set_description(format!("{err:#}"))

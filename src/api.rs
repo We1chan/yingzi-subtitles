@@ -136,7 +136,7 @@ pub fn endpoint(base: &str, kind: &str) -> Result<Url> {
     url.set_path(&target);
     Ok(url)
 }
-pub fn save(root: &Path, v: &mut Value, keys: &mut [String; 2]) -> Result<()> {
+pub fn prepared(v: &Value, keys: &[String; 2]) -> Result<Value> {
     let mut updated = v.clone();
     for (i, k) in [ASR, LLM].into_iter().enumerate() {
         let base = text(&updated[k], "base_url");
@@ -147,7 +147,7 @@ pub fn save(root: &Path, v: &mut Value, keys: &mut [String; 2]) -> Result<()> {
         if !keys[i].is_empty() {
             let key = keys[i].trim();
             ensure!(
-                !key.is_empty() && key.bytes().all(|x| x.is_ascii_graphic()),
+                !key.is_empty() && key.len() <= 8192 && key.bytes().all(|x| x.is_ascii_graphic()),
                 "密钥格式无效"
             );
             let blob = protect(
@@ -157,6 +157,10 @@ pub fn save(root: &Path, v: &mut Value, keys: &mut [String; 2]) -> Result<()> {
             updated[format!("{k}_secret")] = json!(STANDARD.encode(blob));
         }
     }
+    Ok(updated)
+}
+pub fn save(root: &Path, v: &mut Value, keys: &mut [String; 2]) -> Result<()> {
+    let updated = prepared(v, keys)?;
     write_json(&root.join("settings.json"), &updated)?;
     *v = updated;
     keys.iter_mut().for_each(String::clear);
@@ -169,14 +173,145 @@ fn key(v: &Value, k: &str, base: &str) -> Option<String> {
     (!key.is_empty() && text(&stored, "endpoint") == endpoint(base, k).ok()?.as_str())
         .then(|| key.to_owned())
 }
+pub fn model_path(root: &Path, config: &Value, kind: &str) -> std::path::PathBuf {
+    let filename = match kind {
+        "align_model" => "Qwen3-ForcedAligner-0.6B",
+        "translation_model" => "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+        _ => "Qwen3-ASR-1.7B",
+    };
+    let path = Path::new(text(config, kind));
+    if !path.as_os_str().is_empty() && kind != "asr_model" {
+        root.join(path)
+    } else {
+        root.join("models").join(filename)
+    }
+}
+pub fn check_local(root: &Path, v: &Value) -> Result<()> {
+    ensure!(
+        model_path(root, v, "translation_model").is_file()
+            && root.join("runtime/llama-cuda/llama-server.exe").is_file(),
+        "缺少本机翻译模型或 llama-server，请到服务设置补齐组件，或选择在线翻译"
+    );
+    Ok(())
+}
+pub fn test_service(
+    v: &Value,
+    kind: &str,
+    usage: Arc<Mutex<Usage>>,
+    stop: &Stop,
+) -> Result<String> {
+    let api = Api::new(v, kind, usage)?;
+    if kind == ASR {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.wav");
+        let mut wav = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 16000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )?;
+        for _ in 0..16000 {
+            wav.write_sample(0i16)?;
+        }
+        wav.finalize()?;
+        api.speech(&path, 0., 1., &json!({"language":"English"}), stop)?;
+        Ok("语音识别测试成功，服务已返回有效结果".into())
+    } else {
+        let rows = [Cue::new(0., 1., "Good morning.", "English")];
+        let values = api.chat(&rows, &[0], &json!({}), false, stop)?;
+        Ok(format!(
+            "测试翻译成功  ·  Good morning. → {}",
+            values[&0].chars().take(80).collect::<String>()
+        ))
+    }
+}
+pub fn speech_result(v: &Value, lang: &str) -> Result<(String, String)> {
+    let raw = v["text"].as_str().context("转写结果缺少文字")?;
+    let wide = |c: char| matches!(c,'\u{3000}'..='\u{30ff}'|'\u{4e00}'..='\u{9fff}'|'\u{ff00}'..='\u{ffef}');
+    let mut body = String::new();
+    for part in raw.split_whitespace() {
+        if !body.is_empty() && !(body.ends_with(wide) && part.starts_with(wide)) {
+            body.push(' ');
+        }
+        body.push_str(part);
+    }
+    let detected = v["languages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(std::iter::once(&v["language"]))
+        .filter_map(|i| {
+            let code = i
+                .as_str()
+                .unwrap_or_else(|| text(i, "code"))
+                .to_ascii_lowercase();
+            match code.as_str() {
+                "ja" | "jpn" | "japanese" => Some("Japanese"),
+                "cmn" | "yue" | "zho" | "chi" | "chinese" => Some("Chinese"),
+                "en" | "eng" | "english" => Some("English"),
+                _ if code.starts_with("zh") => Some("Chinese"),
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    let language = if !lang.is_empty() {
+        lang
+    } else {
+        match guess(&body) {
+            "Chinese" => detected
+                .iter()
+                .copied()
+                .find(|s| *s != "English")
+                .unwrap_or("Chinese"),
+            "English" if !body.chars().any(|c| c.is_ascii_alphabetic()) => {
+                detected.first().copied().unwrap_or("English")
+            }
+            other => other,
+        }
+    };
+    Ok((body, language.into()))
+}
 #[derive(Clone, Default, Debug)]
 pub struct Usage {
     pub calls: u64,
+    pub limit: Option<u64>,
     pub input: u64,
     pub output: u64,
     pub audio: f64,
     pub cost: f64,
     pub unknown: u64,
+    pub diagnostics: Vec<Value>,
+}
+pub fn summarize(p: &Doc, elapsed: Duration, ok: bool, u: &Usage) -> Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(p.work())?;
+    let append = |file: &str| {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(p.work().join(file))
+    };
+    let mut log = append("run.log")?;
+    writeln!(
+        log,
+        "{}  {}  {:.2}s  {} 条字幕  {} 条待翻译  {}",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        if ok { "完成" } else { "中止" },
+        elapsed.as_secs_f64(),
+        p.cues.len(),
+        p.cues.iter().filter(|c| c.pending()).count(),
+        u.label()
+    )?;
+    if !u.diagnostics.is_empty() {
+        let mut f = append("api-diagnostics.jsonl")?;
+        for event in &u.diagnostics {
+            writeln!(f, "{event}")?;
+        }
+    }
+    Ok(())
 }
 impl Usage {
     pub fn label(&self) -> String {
@@ -253,81 +388,105 @@ impl Api {
             usage,
             prices: ["per_minute", "per_million_in", "per_million_out"]
                 .map(|p| number(&v["rust_prices"], p, 0.)),
-            parallel: number(&opts, "concurrency", 2.).clamp(1., 8.) as usize,
-            batch: number(&opts, "batch_size", 8.).clamp(1., 20.) as usize,
+            parallel: number(&opts, "concurrency", if k == ASR { 4. } else { 2. })
+                .clamp(1., if k == ASR { 8. } else { 4. }) as usize,
+            batch: number(&opts, "batch_size", 10.).clamp(1., 20.) as usize,
             opts,
             _server: None,
         })
     }
-    pub fn local(root: &Path, v: &Value, stop: &Stop, usage: Arc<Mutex<Usage>>) -> Result<Self> {
-        let model = Path::new(text(v, "translation_model"));
-        let model = if model.is_file() {
-            model.to_path_buf()
-        } else {
-            root.join("models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf")
-        };
+    pub fn local(
+        root: &Path,
+        v: &Value,
+        device: &str,
+        stop: &Stop,
+        usage: Arc<Mutex<Usage>>,
+    ) -> Result<Self> {
+        check_local(root, v)?;
+        let model = model_path(root, v, "translation_model");
         let server = root.join("runtime/llama-cuda/llama-server.exe");
-        ensure!(
-            model.is_file() && server.is_file(),
-            "缺少本地翻译模型或 llama-server，请安装完全本地组件，或选择在线翻译"
-        );
-        let port = std::net::TcpListener::bind("127.0.0.1:0")?
-            .local_addr()?
-            .port();
-        let key = uuid::Uuid::new_v4().to_string();
-        let p = Process(
-            cmd(server)
-                .arg("-m")
-                .arg(model)
-                .args([
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    &port.to_string(),
-                    "--api-key",
-                    &key,
-                    "-c",
-                    "8192",
-                    "-ngl",
-                    if text(v, "device") == "cpu" {
-                        "0"
-                    } else {
-                        "99"
-                    },
-                    "--no-webui",
-                ])
-                .spawn()?,
-        );
-        let url = endpoint(&format!("http://127.0.0.1:{port}/v1"), LLM)?;
+        Self::launch_local(|| cmd(&server), &model, device, stop, usage)
+    }
+
+    fn launch_local(
+        server: impl Fn() -> std::process::Command,
+        model: &Path,
+        device: &str,
+        stop: &Stop,
+        usage: Arc<Mutex<Usage>>,
+    ) -> Result<Self> {
+        let cpu = device == "cpu";
+        let attempts: &[usize] = if cpu { &[1] } else { &[4, 1] };
+        let threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .min(8);
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(300))
             .build()?;
-        for _ in 0..360 {
-            if client
-                .get(format!("http://127.0.0.1:{port}/health"))
-                .timeout(Duration::from_millis(500))
-                .bearer_auth(&key)
-                .send()
-                .is_ok_and(|r| r.status().is_success())
-            {
-                return Ok(Self {
-                    url,
-                    client,
-                    key,
-                    opts: json!({"model":"local","response_format":"json_object"}),
-                    next: Mutex::new(Instant::now()),
-                    usage,
-                    prices: [0.; 3],
-                    parallel: 1,
-                    batch: 1,
-                    _server: Some(Mutex::new(p)),
-                });
+        for &slots in attempts {
+            check(stop)?;
+            let port = std::net::TcpListener::bind("127.0.0.1:0")?
+                .local_addr()?
+                .port();
+            let key = uuid::Uuid::new_v4().to_string();
+            let url = endpoint(&format!("http://127.0.0.1:{port}/v1"), LLM)?;
+            let mut p = Process(
+                server()
+                    .arg("-m")
+                    .arg(model)
+                    .args([
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        &port.to_string(),
+                        "--api-key",
+                        &key,
+                        "-c",
+                        &(4096 * slots).to_string(),
+                        "-ngl",
+                        if cpu { "0" } else { "99" },
+                        "-t",
+                        &threads.to_string(),
+                        "--parallel",
+                        &slots.to_string(),
+                        "--no-webui",
+                    ])
+                    .spawn()?,
+            );
+            for _ in 0..360 {
+                check(stop)?;
+                if p.0.try_wait()?.is_some() {
+                    // A larger KV cache may not fit. Only retry before sending work.
+                    ensure!(slots > 1, "本机翻译引擎启动失败，请检查 GGUF 模型和设备");
+                    break;
+                }
+                if client
+                    .get(format!("http://127.0.0.1:{port}/health"))
+                    .timeout(Duration::from_millis(500))
+                    .bearer_auth(&key)
+                    .send()
+                    .is_ok_and(|r| r.status().is_success())
+                {
+                    return Ok(Self {
+                        url,
+                        client,
+                        key,
+                        opts: json!({"model":"local","response_format":"json_object","max_tokens":1024}),
+                        next: Mutex::new(Instant::now()),
+                        usage,
+                        prices: [0.; 3],
+                        parallel: slots,
+                        batch: 1,
+                        _server: Some(Mutex::new(p)),
+                    });
+                }
+                wait(stop, Instant::now() + Duration::from_millis(250))?;
             }
-            wait(stop, Instant::now() + Duration::from_millis(500))?;
         }
-        bail!("本地翻译引擎启动超时")
+        bail!("本机翻译引擎启动超时")
     }
     fn send(
         &self,
@@ -336,7 +495,16 @@ impl Api {
         make: impl Fn() -> reqwest::blocking::RequestBuilder,
     ) -> Result<Value> {
         for attempt in 0..3 {
-            let rpm = number(&self.opts, "requests_per_minute", 0.).clamp(0., 600.);
+            let rpm = number(
+                &self.opts,
+                "requests_per_minute",
+                if audio > 0. || self._server.is_some() {
+                    0.
+                } else {
+                    60.
+                },
+            )
+            .clamp(0., 600.);
             let turn = {
                 let mut next = self.next.lock().unwrap();
                 let t = Instant::now().max(*next);
@@ -346,8 +514,20 @@ impl Api {
                 t
             };
             wait(stop, turn)?;
-            self.usage.lock().unwrap().calls += 1;
+            {
+                let mut stats = self.usage.lock().unwrap();
+                ensure!(
+                    stats.limit.is_none_or(|limit| stats.calls < limit),
+                    "本次对比已达到请求上限"
+                );
+                stats.calls += 1;
+            }
+            let started = Instant::now();
             let r = make().bearer_auth(&self.key).send();
+            if self._server.is_none() {
+                let status = r.as_ref().ok().map(|r| r.status().as_u16());
+                self.usage.lock().unwrap().diagnostics.push(json!({"at":chrono::Utc::now().timestamp(),"stage":if audio>0.{"speech"}else{"chat"},"attempt":attempt+1,"status":status,"audio_seconds":audio,"elapsed_ms":started.elapsed().as_millis()}));
+            }
             let mut delay = 1 << attempt;
             if let Ok(resp) = r {
                 let status = resp.status().as_u16();
@@ -446,19 +626,7 @@ impl Api {
             }
             self.client.post(self.url.clone()).multipart(form)
         })?;
-        let body = v["text"]
-            .as_str()
-            .context("转写结果缺少文字")?
-            .trim()
-            .to_owned();
-        let mut language = if lang.is_empty() { guess(&body) } else { lang };
-        if lang.is_empty()
-            && language == "Chinese"
-            && (v["languages"][0]["code"] == "ja" || v["language"] == "ja")
-        {
-            language = "Japanese";
-        }
-        Ok((body, language.into()))
+        speech_result(&v, lang)
     }
     pub fn chat(
         &self,
@@ -499,7 +667,16 @@ impl Api {
         if !matches!(effort, "" | "default") {
             payload["reasoning_effort"] = json!(effort);
         }
-        let thinking = text(&self.opts, "thinking_mode");
+        let mut thinking = text(&self.opts, "thinking_mode");
+        if matches!(thinking, "auto" | "")
+            && self.url.host_str() == Some("api.deepseek.com")
+            && matches!(
+                model,
+                "deepseek-flash" | "deepseek-v4-flash" | "deepseek-v4-pro"
+            )
+        {
+            thinking = "disabled";
+        }
         if matches!(thinking, "enabled" | "disabled") {
             payload["thinking"] = json!({"type":thinking});
         }
@@ -524,7 +701,11 @@ impl Api {
             let value = match self.send(stop, 0., || {
                 self.client.post(self.url.clone()).json(&payload)
             }) {
-                Err(err) if err.to_string().contains("HTTP 400") && matches!(mode, "auto" | "") => {
+                Err(err)
+                    if matches!(mode, "auto" | "")
+                        && (err.to_string().contains("HTTP 400")
+                            || err.to_string().contains("HTTP 422")) =>
+                {
                     continue
                 }
                 result => result?,
@@ -561,4 +742,55 @@ impl Api {
         }
         bail!("服务拒绝了请求格式，请检查模型设置")
     }
+}
+
+#[test]
+#[ignore = "Uses the inference environment's Python interpreter as a loopback server"]
+fn translation_device_and_fallback() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tmp = tempfile::tempdir()?;
+    let script = tmp.path().join("server.py");
+    let attempts = tmp.path().join("attempts.txt");
+    std::fs::write(
+        &script,
+        r#"import http.server, sys
+args=sys.argv
+def arg(key): return args[args.index(key)+1]
+slots=arg('--parallel')
+with open(args[1],'a') as log: log.write(f"{arg('-ngl')},{slots},{arg('-c')}\n")
+if args[2]=='fail_multi' and slots=='4': sys.exit(1)
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        ok=self.path=='/health' and self.headers['Authorization']=='Bearer '+arg('--api-key')
+        self.send_response(200 if ok else 403)
+        self.end_headers()
+    def log_message(self,*args): pass
+http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),Handler).serve_forever()
+"#,
+    )?;
+    for (device, mode, expected) in [
+        ("cpu", "normal", 1),
+        ("auto", "normal", 4),
+        ("auto", "fail_multi", 1),
+    ] {
+        let api = Api::launch_local(
+            || {
+                let mut c = cmd(root.join(".venv/Scripts/python.exe"));
+                c.arg("-B").arg(&script).arg(&attempts).arg(mode);
+                c
+            },
+            Path::new("fake.gguf"),
+            device,
+            &stop_flag(),
+            Default::default(),
+        )?;
+        assert_eq!(api.parallel, expected);
+    }
+    assert_eq!(
+        std::fs::read_to_string(attempts)?
+            .lines()
+            .collect::<Vec<_>>(),
+        ["0,1,4096", "99,4,16384", "99,4,16384", "99,1,4096"]
+    );
+    Ok(())
 }

@@ -16,46 +16,12 @@ if (-not $Profile) {
 }
 $asrPlan = Get-InstallPlan -Root $asrRoot -Profile $Profile -Device $Device
 if ($PlanOnly) { $asrPlan | ConvertTo-Json -Depth 4; exit 0 }
-Write-Host "安装方式：$Profile；运行设备：$($asrPlan.device)；下载组件：$($asrPlan.assets -join ', ')"
-Write-Host "预计需要可用空间约 $($asrPlan.required_free_gb) GB；当前可用 $($asrPlan.available_gb) GB（包含临时下载预算）"
-if (-not $asrPlan.device_available) { throw '未检测到可用的 NVIDIA 驱动。请使用 -Device cpu，或安装驱动后重试。' }
-if ($asrPlan.available_gb -lt $asrPlan.required_free_gb) { throw '磁盘可用空间不足。请释放空间或将应用移到其他磁盘，再运行安装。' }
-if (-not (Test-Path -LiteralPath (Join-Path $asrRoot '.venv\Scripts\python.exe')) -and
-    -not (Get-Command uv -ErrorAction SilentlyContinue) -and -not (Get-Command py -ErrorAction SilentlyContinue)) {
-    throw '需要 Python 3.12 或 uv。请先安装，再运行 setup.cmd。'
+& (Join-Path $PSScriptRoot 'setup-inference.ps1') -Profile $Profile -Device $Device
+$exe = Join-Path $asrRoot 'yingzi.exe'
+if (Test-Path -LiteralPath (Join-Path $asrRoot 'Cargo.toml')) {
+    & (Join-Path $PSScriptRoot 'build-native.ps1')
 }
-Set-Location -LiteralPath $asrRoot
-$env:UV_CACHE_DIR = Join-Path $asrRoot '.cache\uv'
-$env:PIP_CACHE_DIR = Join-Path $asrRoot '.cache\pip'
-$env:TEMP = Join-Path $asrRoot '.cache\temp'
-$env:TMP = $env:TEMP
-New-Item -ItemType Directory -Force $env:TEMP | Out-Null
-if (-not (Test-Path '.venv\Scripts\python.exe')) {
-    if (Get-Command uv -ErrorAction SilentlyContinue) { uv venv --python 3.12 .venv }
-    else { py -3.12 -m venv .venv }
-    if ($LASTEXITCODE -ne 0) { throw '创建环境失败。需要 Python 3.12，请检查后重试。' }
-}
-$asrPython = Join-Path $asrRoot '.venv\Scripts\python.exe'
-& $asrPython -c 'import sys; assert sys.version_info[:2] == (3,12), "Python 3.12 is required"'
-if ($LASTEXITCODE -ne 0) { throw '现有环境不是 Python 3.12，请修复环境后重试。' }
-& $asrPython -m ensurepip --upgrade
-if ($LASTEXITCODE -ne 0) { throw 'pip 初始化失败。' }
-& $asrPython -m pip install @($asrPlan.torch_packages) --index-url $asrPlan.torch_index
-if ($LASTEXITCODE -ne 0) { throw 'PyTorch 安装失败。' }
-if ($asrPlan.device -eq 'cuda') {
-    & $asrPython -c 'import torch; assert torch.cuda.is_available(), "CUDA is unavailable"'
-    if ($LASTEXITCODE -ne 0) { throw 'CUDA 不可用，请更新 NVIDIA 驱动，或使用 -Device cpu 重试。' }
-}
-$asrLock = Join-Path $asrRoot '.cache\requirements-app-lock.txt'
-Get-Content -LiteralPath (Join-Path $asrRoot 'requirements-lock.txt') |
-    Where-Object { $_ -notmatch '^(torch|torchaudio)==' } | Set-Content -LiteralPath $asrLock -Encoding Ascii
-& $asrPython -m pip install -r $asrLock --index-url https://pypi.org/simple
-if ($LASTEXITCODE -ne 0) { throw '应用依赖安装失败。' }
-& $asrPython -m pip check
-if ($LASTEXITCODE -ne 0) { throw '依赖检查失败，请修复后再下载模型。' }
-& $asrPython -u tools\download_assets.py @($asrPlan.assets)
-if ($LASTEXITCODE -ne 0) { throw '模型下载失败。再次运行相同安装方式可续传。' }
-& $asrPython tools\configure_install.py --profile $Profile --device $asrPlan.device
-if ($LASTEXITCODE -ne 0) { throw '安装选项保存失败，已保留原设置。' }
-& (Join-Path $PSScriptRoot 'create_shortcut.ps1')
-Write-Host '安装完成。打开映字桌面快捷方式或启动映字.vbs。' -ForegroundColor Green
+if (-not (Test-Path -LiteralPath $exe)) { throw '找不到 yingzi.exe。请重新解压程序或从源码构建。' }
+& (Join-Path $PSScriptRoot 'native-shortcut.ps1')
+& (Join-Path $PSScriptRoot 'register_project.ps1')
+Write-Host '已完成安装，可从桌面或安装目录打开映字。' -ForegroundColor Green

@@ -58,16 +58,20 @@ fn install(test: Option<PathBuf>) -> io::Result<()> {
         env::var_os("LOCALAPPDATA").ok_or_else(|| io::Error::other("无法访问用户目录"))?,
     )
     .join("Programs/Yingzi");
-    if message(&format!("安装映字 Rust 版到\n{}\n\n请先关闭本目录下运行的映字。安装将更新程序文件，保留已有工程和设置。\n\n本机生成字幕需另行下载模型。是否继续？",dir.display()),0x24)!=6{return Ok(())}
+    if message(&format!("安装映字到\n{}\n\n请先关闭本目录下运行的映字。安装将更新程序文件，保留已有工程和设置，并注册当前用户的 .yingziproj 文件关联。\n\n本机生成字幕需另行下载模型。是否继续？",dir.display()),0x24)!=6{return Ok(())}
     unpack(&dir)?;
     let shortcut = windows_tool("WindowsPowerShell/v1.0/powershell.exe")?
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(dir.join("tools/native-shortcut.ps1"))
         .status();
-    let notice = if shortcut.is_ok_and(|s| s.success()) {
+    let registered = windows_tool("WindowsPowerShell/v1.0/powershell.exe")?
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(dir.join("tools/register_project.ps1"))
+        .status();
+    let notice = if shortcut.is_ok_and(|s| s.success()) && registered.is_ok_and(|s| s.success()) {
         ""
     } else {
-        "未创建桌面快捷方式，请从安装目录启动。"
+        "快捷方式或工程关联未完成，请从安装目录启动。"
     };
     if message(&format!("安装完成。{notice}\n{}\n\n需要本机识别时，请运行 setup-inference.cmd。\n现在启动映字吗？",dir.display()),0x44)==6{
         Command::new(dir.join("yingzi.exe")).current_dir(dir).spawn()?;

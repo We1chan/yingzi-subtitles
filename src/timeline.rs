@@ -82,23 +82,78 @@ fn ending(s: &str, english: bool) -> bool {
             .all(|x| x.len() == 1 && x.chars().all(|c| c.is_ascii_alphabetic()))
 }
 static PROTECTED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\d+(?:[.,．:/_-]\d+)*\s*(?:万元|亿元|小时|分钟|公里|千米|公斤|千克|毫升|个月|元|年|月|日|号|点|分|秒|米|℃|度|岁|个|次|天|周|%|％)|[A-Za-z0-9Ａ-Ｚａ-ｚ０-９]+(?:[.'’:/_%％-][A-Za-z0-9Ａ-Ｚａ-ｚ０-９]+)*|但是|不过|然后|所以|因此|而且|如果|因为|虽然|尽管|否则|接下来|与此同时|也就是说|しかし|そして|だから|それでも|それから|けれども|けれど|だけど|つまり|ところが|そのため").unwrap()
+    Regex::new(r"\d+(?:[.,．:/_-]\d+)*\s*(?:万元|亿元|小时|分钟|公里|千米|公斤|千克|毫升|个月|元|年|月|日|号|点|分|秒|米|℃|度|岁|个|次|天|周|%|％)|[A-Za-z0-9Ａ-Ｚａ-ｚ０-９]+(?:[.'’:/_%％-][A-Za-z0-9Ａ-Ｚａ-ｚ０-９]+)*|但是|不过|然后|所以|因此|而且|另外|如果|因为|虽然|尽管|否则|接下来|与此同时|也就是说|しかし|そして|だから|それでも|それから|けれども|けれど|だけど|つまり|ところが|そのため").unwrap()
 });
+fn fixed_breaks(
+    text: &str,
+    words: &[(usize, f64, f64)],
+    lang: &str,
+    max_chars: usize,
+) -> Vec<usize> {
+    let mut result = vec![];
+    let mut first = 0;
+    while first < words.len() {
+        let begin = if first == 0 { 0 } else { words[first - 1].0 };
+        let mut last = first;
+        let mut soft = None;
+        for i in first..words.len() {
+            let line = text[begin..words[i].0].trim();
+            let count = line.chars().count();
+            let elapsed = words[i].2 - words[first].1;
+            if i > first && (count > max_chars || elapsed > 6.) {
+                if let Some(j) = soft {
+                    last = j;
+                } else if last > first
+                    && ["けれど", "けど"]
+                        .iter()
+                        .any(|w| text[begin..words[last].0].ends_with(w))
+                {
+                    last -= 1;
+                }
+                break;
+            }
+            last = i;
+            if count >= 8 && line.ends_with(['、', '，', ',', ';', '；', ':', '：']) {
+                soft = Some(i);
+            }
+            if i + 1 < words.len() && words[i + 1].1 - words[i].2 > 0.5
+                || ending(line, lang == "English") && elapsed >= 0.8
+            {
+                break;
+            }
+        }
+        if lang == "Japanese"
+            && last > first
+            && last + 1 < words.len()
+            && normalized(text[words[last].0..].trim()).0.len() <= 1
+            && !ending(&text[begin..words[last].0], false)
+            && text[words[last - 1].0..].trim().chars().count() <= max_chars
+            && words[words.len() - 1].2 - words[last].1 <= 6.
+            && words[last].1 - words[last - 1].2 <= 0.5
+        {
+            last -= 1;
+        }
+        first = last + 1;
+        result.push(first);
+    }
+    result
+}
 fn breaks(text: &str, words: &[(usize, f64, f64)], lang: &str, fixed: Option<usize>) -> Vec<usize> {
+    if let Some(max) = fixed {
+        return fixed_breaks(text, words, lang, max);
+    }
     let en = lang == "English";
     let n = words.len();
     let at = |i: usize| if i == 0 { 0 } else { words[i - 1].0 };
     let length = |a, b| {
         let s = text[at(a)..at(b)].trim();
-        if en || fixed.is_some() {
+        if en {
             s.chars().count() as f64
         } else {
             UnicodeWidthStr::width(s) as f64 / 2.
         }
     };
-    let limit = fixed
-        .map(|x| x as f64)
-        .unwrap_or(if en { 112. } else { 44. });
+    let limit = if en { 112. } else { 44. };
     let target = if en { 72. } else { 28. };
     let mut blocked = vec![false; n + 1];
     for m in PROTECTED.find_iter(text) {
@@ -111,24 +166,70 @@ fn breaks(text: &str, words: &[(usize, f64, f64)], lang: &str, fixed: Option<usi
     let mut result = vec![];
     let mut first = 0;
     let mut penalties = vec![0.; n + 1];
+    let mut clauses = vec![false; n + 1];
     for i in 1..=n {
         let l = text[..at(i)].trim_end();
         let r = text[at(i)..].trim_start();
-        let token = text[at(i - 1)..at(i)].trim().to_lowercase();
+        let part = text[at(i - 1)..at(i)].trim().to_lowercase();
+        let token = part.trim_matches(['"', '\'', '“', '”', '‘', '’', '(', ')', '[', ']']);
+        let next = if i < n {
+            text[at(i)..at(i + 1)]
+                .trim()
+                .trim_end_matches(['。', '！', '？', '!', '?', '、', '，', ','])
+        } else {
+            ""
+        };
         let gap = if i < n {
             words[i].1 - words[i - 1].2
         } else {
             0.
         };
         let end = ending(l, en);
-        let comma = l.ends_with(['、', '，', ',', ';', '；', ':', '：']);
-        let dep=match lang{
-            "English"=>"a an the this that these those my your his her its our their to of in on at by for from with into over under not very more most and or if because although would could should must can will shall is are was were be been being have has had do does did each every any some all both either neither many much few several multiple i you he she it we they mr. dr. prof.".split_whitespace().any(|s|s==token),
-            "Chinese"=>l.ends_with(|c:char|"的地得把被将在向对从为给让不很更最这那每".contains(c)),
-            _=>r.starts_with(|c:char|"はがをにへともでのねよ".contains(c))||["ます","でした","です","ない","から","まで","ません","って"].iter().any(|s|r.starts_with(s))
+        let stripped = l.trim_end_matches([
+            '"', '\'', '”', '’', '）', ')', ']', '」', '』', '】', '》', '〉',
+        ]);
+        let comma = stripped.ends_with(['、', '，', ',', ';', '；', ':', '：']);
+        let weak = |w: &str| {
+            "a an the this that these those my your his her its our their to of in on at by for from with into over under not very more most and or if because although would could should must can will shall is are was were be been being have has had do does did each every any some all both either neither many much few several multiple i you he she it we they".split_whitespace().any(|s|s==w)
         };
-        let clause = comma
-            || [
+        let zh = lang == "Chinese"
+            && stripped.ends_with(|c: char| "的地得把被将在向对从为给让不很更最这那每".contains(c));
+        let jp = lang == "Japanese";
+        let suffix = jp
+            && [
+                "は",
+                "が",
+                "を",
+                "に",
+                "へ",
+                "と",
+                "も",
+                "で",
+                "の",
+                "ね",
+                "よ",
+                "から",
+                "まで",
+                "より",
+                "だけ",
+                "って",
+                "です",
+                "ます",
+                "た",
+                "て",
+                "ない",
+                "たい",
+                "でした",
+                "ません",
+            ]
+            .contains(&next);
+        let particle = jp && ["は", "が", "を", "に", "へ", "の", "と"].contains(&token);
+        let dep = zh
+            || suffix
+            || particle
+            || en && weak(token.trim_end_matches(['.', ',', ';', ':', '!', '?']));
+        let starters: &[&str] = match lang {
+            "English" => &[
                 "but ",
                 "because ",
                 "although ",
@@ -139,38 +240,84 @@ fn breaks(text: &str, words: &[(usize, f64, f64)], lang: &str, fixed: Option<usi
                 "unless ",
                 "then ",
                 "and ",
+            ],
+            "Japanese" => &[
+                "しかし",
+                "そして",
+                "だから",
+                "それでも",
+                "それから",
+                "けれども",
+                "けれど",
+                "だけど",
+                "つまり",
+                "ところが",
+                "そのため",
+            ],
+            "Chinese" => &[
                 "但是",
                 "不过",
                 "然后",
                 "所以",
+                "因此",
+                "而且",
+                "另外",
                 "如果",
                 "因为",
-                "しかし",
-                "そして",
-                "だから",
-                "けれど",
-            ]
-            .iter()
-            .any(|s| r.starts_with(s));
-        penalties[i] = (if end {
+                "虽然",
+                "尽管",
+                "否则",
+                "接下来",
+                "与此同时",
+                "也就是说",
+            ],
+            _ => &[],
+        };
+        let right = r.chars().take(32).collect::<String>().to_ascii_lowercase();
+        clauses[i] = comma || starters.iter().any(|s| right.starts_with(s));
+        let mut cost: f64 = if end {
             0.
         } else if comma {
             1.5
-        } else if clause || gap >= 0.3 {
+        } else if clauses[i] || gap >= 0.3 {
             2.
         } else if gap >= 0.15 {
             4.
         } else {
             8.
-        }) + if dep && !comma { 14. } else { 0. };
-        if i < n
-            && gap < 2.
-            && (blocked[i] || (!end && (gap < if fixed.is_some() { 0.5 } else { 1. } || dep)))
-        {
+        };
+        if !end && !comma {
+            if en
+                && (weak(token)
+                    || ["dr", "mr", "mrs", "ms", "prof"].contains(&token.trim_end_matches('.')))
+            {
+                cost += 12.;
+            }
+            if zh {
+                cost += 9.;
+            }
+            if suffix {
+                cost += 16.;
+            }
+            if particle {
+                cost += 6.;
+            }
+            if jp
+                && !suffix
+                && ["です", "ます", "でした", "ません", "だった", "ください"]
+                    .iter()
+                    .any(|s| stripped.ends_with(s))
+            {
+                cost = cost.min(2.);
+                clauses[i] = true;
+            }
+        }
+        penalties[i] = cost;
+        if i < n && gap < 2. && (blocked[i] || (!end && (gap < 1. || dep))) {
             continue;
         }
         let duration = words[i - 1].2 - words[first].1;
-        if length(first, i) <= limit && duration <= if end && fixed.is_none() { 8. } else { 6. } {
+        if length(first, i) <= limit && duration <= if end { 8. } else { 6. } {
             result.push(i);
             first = i;
             continue;
@@ -179,7 +326,7 @@ fn breaks(text: &str, words: &[(usize, f64, f64)], lang: &str, fixed: Option<usi
         let mut costs = vec![f64::INFINITY; i - first + 1];
         costs[0] = 0.;
         let mut prev = vec![0; i - first + 1];
-        let strong = penalties[first + 1..i].iter().any(|x| *x <= 2.);
+        let strong = (first + 1..i).any(|j| clauses[j] && !blocked[j]);
         let mut starts = vec![first];
         for b in first + 1..=i {
             if b < i && blocked[b] {
@@ -198,7 +345,7 @@ fn breaks(text: &str, words: &[(usize, f64, f64)], lang: &str, fixed: Option<usi
                     + 0.6 * ((if en { 12. } else { 5. }) - len).max(0.)
                     + (t - 5.).max(0.).powi(2);
                 if b < i {
-                    cost += penalties[b] + if strong && penalties[b] > 2. { 8. } else { 0. };
+                    cost += penalties[b] + if strong && !clauses[b] { 8. } else { 0. };
                 }
                 if cost < costs[b - first] {
                     costs[b - first] = cost;
@@ -254,12 +401,16 @@ fn flush(
         "时间轴未覆盖完整原文"
     );
     let mut from = 0;
+    let block = out.len();
     for to in breaks(s, &b, language, fixed) {
         let line = s[if from == 0 { 0 } else { b[from - 1].0 }..b[to - 1].0].trim();
         let t = b[from].1.max(0.);
         let mut x = Cue::new(t, b[to - 1].2.max(t + 0.08), line, language);
         if let Some(p) = out.last_mut() {
-            if x.start < p.end {
+            if block > 0 && from == 0 && x.start < p.end {
+                x.start = p.end;
+                x.end = x.end.max(x.start + 0.001);
+            } else if x.start < p.end {
                 p.end = x.start.max(p.start + 0.001);
                 x.start = p.end;
                 x.end = x.end.max(x.start + 0.001);

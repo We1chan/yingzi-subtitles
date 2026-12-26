@@ -63,6 +63,33 @@ fn library_check() -> Result<()> {
         times.sort();
         let now = std::time::Instant::now();
         let v = resegment(&doc)?;
+        if let Some(folder) = std::env::var_os("YINGZI_PARITY_FIXTURES") {
+            let state: State = serde_json::from_value(read_json(&doc.cache().join("state.json"))?)?;
+            for (mode, prefix) in [("smart", "parity"), ("fixed", "fixed")] {
+                let mut opts = doc.options.clone();
+                opts["segmentation_mode"] = json!(mode);
+                let got = segment(&state, &opts)?;
+                let expected: Vec<Cue> = serde_json::from_slice(&fs::read(
+                    Path::new(&folder).join(format!("{prefix}-{}.json", doc.cues.len())),
+                )?)?;
+                let mut different = 0;
+                let mut timing = 0;
+                for (a, b) in got.iter().zip(&expected) {
+                    if a.text != b.text || a.language != b.language {
+                        different += 1;
+                    }
+                    if ms(a.start) != ms(b.start) || ms(a.end) != ms(b.end) {
+                        timing += 1;
+                    }
+                }
+                println!(
+                    "{prefix}: expected {} · got {} · text/language {different} · timing {timing}",
+                    expected.len(),
+                    got.len()
+                );
+                assert_eq!((expected.len(), different, timing), (got.len(), 0, 0));
+            }
+        }
         println!(
             "{} cues -> {} cues; resegmented {:?}; waveform median {} us",
             doc.cues.len(),
@@ -111,6 +138,7 @@ fn real_export() -> Result<()> {
     for fmt in ["mp4", "wav", "m4a", "mp3", "flac"] {
         let target = tmp.path().join(format!("片段{fmt}.{fmt}"));
         let export = Export {
+            clip: false,
             target: target.clone(),
             start: 0.5,
             end: 2.5,
@@ -261,7 +289,7 @@ fn mock_providers_and_encrypted_settings() -> Result<()> {
     let base = format!("http://{}/v1", listener.local_addr()?);
     let mut v = settings(tmp.path())?;
     for k in [ASR, LLM] {
-        v[k] = json!({"base_url":base,"model":"unit","timeout":5});
+        v[k] = json!({"base_url":base,"model":"unit","timeout":5,"requests_per_minute":0});
     }
     v["rust_prices"] = json!({"per_minute":6,"per_million_in":1,"per_million_out":2});
     let mut keys = ["local-test-secret".into(), "local-test-secret".into()];
@@ -274,6 +302,12 @@ fn mock_providers_and_encrypted_settings() -> Result<()> {
     assert!(endpoint("http://example.invalid", ASR).is_err());
     let mock = std::thread::spawn(move || -> Result<()> {
         for (status, route, response) in [
+            (200, "audio/transcriptions", json!({"text":""})),
+            (
+                200,
+                "chat/completions",
+                json!({"choices":[{"message":{"content":"{\"translations\":[{\"id\":1,\"text\":\"早上好\"}]}"}}]}),
+            ),
             (429, "audio/transcriptions", json!({})),
             (200, "audio/transcriptions", json!({"text":"City"})),
             (
@@ -323,6 +357,11 @@ fn mock_providers_and_encrypted_settings() -> Result<()> {
         Ok(())
     });
     let stop = stop_flag();
+    let trial = prepared(&v, &["local-test-secret".into(), String::new()])?;
+    let test_usage = Arc::new(Mutex::new(Usage::default()));
+    assert!(test_service(&trial, ASR, test_usage.clone(), &stop)?.contains("成功"));
+    assert!(test_service(&trial, LLM, test_usage.clone(), &stop)?.contains("早上好"));
+    assert_eq!(test_usage.lock().unwrap().calls, 2);
     let asr = Api::new(&v, ASR, usage.clone())?;
     let fixture = silent_wav(tmp.path())?;
     let (text, lang) = asr.speech(&fixture, 0., 1., &json!({}), &stop)?;
@@ -450,5 +489,249 @@ fn local_benchmark() -> Result<()> {
     }
     engine.release();
     assert!(!engine.resident());
+    Ok(())
+}
+
+#[test]
+fn project_import_dedup_and_full_history() -> Result<()> {
+    use crate::studio::Studio;
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("外部");
+    let target = tmp.path().join("本机");
+    let mut d = Doc::create(
+        &source,
+        Path::new(""),
+        json!({"language":"Japanese","future":true}),
+    )?;
+    d.cues = vec![
+        Cue::new(0., 1., "あい", "Japanese"),
+        Cue::new(1., 2., "あ世界", "Japanese"),
+    ];
+    d.editor =
+        json!({"step":2,"selected_rows":[0,1,8],"search":"あ","last_export_target":"demo.srt"});
+    d.extra.insert("preserve".into(), json!(123));
+    d.save()?;
+    fs::create_dir_all(d.work())?;
+    fs::write(d.work().join("original.srt"), "original")?;
+    let mut s = Studio::new(target.clone());
+    s.import(&d.path)?;
+    let first = s.doc.as_ref().unwrap().clone();
+    assert_eq!(s.selected.len(), 2);
+    s.query = "世界".into();
+    s.refilter();
+    assert_eq!(s.rows(), vec![1]);
+    s.query = "あ".into();
+    s.refilter();
+    s.select(0, false, false, false);
+    s.select(1, true, false, false);
+    assert_eq!(s.tab, 2);
+    assert_eq!(s.last_output, Some("demo.srt".into()));
+    assert_eq!(first.extra["preserve"], 123);
+    assert_eq!(
+        fs::read_to_string(first.work().join("original.srt"))?,
+        "original"
+    );
+    first.snapshot("初始版本")?;
+    let snapshot = first.versions()[0].clone();
+    s.opts["language"] = json!("English");
+    s.query.clear();
+    s.edited();
+    s.flush()?;
+    s.import(&d.path)?;
+    assert_eq!(s.opts["language"], "English");
+    assert_eq!(library(&target, false).len(), 1);
+    assert!(s.compare_history(&d.path).is_err());
+    s.compare_history(&snapshot)?;
+    s.restore_history()?;
+    assert_eq!(s.opts["language"], "Japanese");
+    assert_eq!(s.query, "あ");
+    assert_eq!(s.selected.len(), 2);
+    assert!(first.versions().len() >= 2);
+    s.select(0, false, false, false);
+    s.begin_split()?;
+    s.split_at = 0.45;
+    s.split_pos = 1;
+    s.split()?;
+    assert_eq!(s.cues()[0].end, 0.45);
+    assert_eq!(s.cues()[1].text, "い");
+    s.undo(false);
+    s.flush()?;
+    assert_eq!(s.cues(), &d.cues);
+    assert_eq!(Doc::load(&d.path)?.cues, d.cues);
+    Ok(())
+}
+#[test]
+fn subtitle_markup_and_boundaries() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let p = tmp.path().join("in.srt");
+    let a = "1\r00:00:00,000 --> 00:00:01,000\r<b>X&amp;Y</b><br />&#x4E2D;";
+    fs::write(&p, a)?;
+    assert_eq!(formats::read_srt(&p)?[0].text, "X&Y\n中");
+    for bad in [
+        format!("{a}\r00:00:01,200 --> 00:00:01,300\rA"),
+        format!("{a}\0"),
+    ] {
+        fs::write(&p, bad)?;
+        assert!(formats::read_srt(&p).is_err());
+    }
+    Ok(())
+}
+#[test]
+fn mp4_track_selection_and_cropped_ass() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tmp = tempfile::tempdir()?;
+    let src = tmp.path().join("双音轨.mkv");
+    let stop = stop_flag();
+    execute(
+        ff(root)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=640x360:r=24:d=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=2",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "1:a",
+                "-c:v",
+                "libx264",
+                "-c:a:0",
+                "aac",
+                "-c:a:1",
+                "pcm_s16le",
+            ])
+            .arg(&src),
+        &stop,
+    )?;
+    let mut d = Doc::create(
+        tmp.path(),
+        &src,
+        json!({"video_export":{"audio_track":"all","audio_mode":"auto","rate_mode":"bitrate","video_bitrate":900,"sample_rate":48000,"channels":2,"encoder":"cpu","crop_subtitles":true},"subtitle_style":{"background_opacity":60,"radius":4,"padding":6,"line_spacing":7}}),
+    )?;
+    d.cues = vec![Cue::new(0., 2., "字幕", "Chinese")];
+    let info = probe(root, &src)?;
+    assert_eq!(
+        info.plan(&d.options["video_export"], 0)?.tracks,
+        vec![(0, true), (1, false)]
+    );
+    assert!(info.plan(&json!({"audio_mode":"copy"}), 0).is_err());
+    assert!(info.plan(&json!({"audio_track":2}), 0).is_err());
+    assert_eq!(
+        info.plan(&json!({"audio_track":1,"audio_mode":"aac"}), 0)?
+            .tracks,
+        vec![(1, false)]
+    );
+    assert!(formats::can_crop(&d.cues, &d.options));
+    let frame = caption_frame(
+        root,
+        &formats::burn_script(&d.cues, "original", &d.options, false)?,
+    )?;
+    assert_eq!(frame.pixels[0].a(), 0);
+    assert!(frame
+        .pixels
+        .iter()
+        .any(|pixel| pixel.a() > 200 && pixel.r() > 100));
+    let target = tmp.path().join("测试.mp4");
+    let e = Export {
+        clip: false,
+        target: target.clone(),
+        start: 0.,
+        end: 2.,
+        mode: "original".into(),
+        burn: true,
+        sidecar: false,
+        track: 0,
+    };
+    encode(root, &d, &src, &e, &stop)?;
+    let out = probe(root, &target)?;
+    assert_eq!(
+        out.audio.iter().map(|a| a.0.as_str()).collect::<Vec<_>>(),
+        ["aac", "aac"]
+    );
+    let details = ff(root).arg("-i").arg(&target).output()?;
+    let log = String::from_utf8_lossy(&details.stderr);
+    assert!(log.contains("48000 Hz, stereo") && log.contains("44100 Hz, mono"));
+    let pixels = ff(root)
+        .arg("-i")
+        .arg(&target)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .output()?;
+    assert!(
+        pixels
+            .stdout
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .skip(640 * 180)
+            .any(|p| p[0] > 150 && p[1] > 150),
+        "字幕未烧录"
+    );
+    Ok(())
+}
+
+#[test]
+fn api_language_and_preflight() -> Result<()> {
+    use crate::api::*;
+    assert_eq!(
+        speech_result(
+            &json!({"text":" 我 \n 国  ABC  ","languages":[{"code":"ja"}]}),
+            ""
+        )?,
+        ("我国 ABC".into(), "Japanese".into())
+    );
+    assert_eq!(
+        speech_result(&json!({"text":"Hello","languages":["zh-cn"]}), "")?.1,
+        "English"
+    );
+    let tmp = tempfile::tempdir()?;
+    let mut p = Doc::create(
+        tmp.path(),
+        &silent_wav(tmp.path())?,
+        json!({"recognition_backend":"online","translation_backend":"online","bilingual":true,"language":"English"}),
+    )?;
+    let runner = Runner::new(tmp.path(), Arc::new(|_, _| {}))?;
+    assert!(runner
+        .generate(&mut p, false, false)
+        .unwrap_err()
+        .to_string()
+        .contains("翻译接口"));
+    assert_eq!(runner.usage.lock().unwrap().calls, 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "Round-trip real library projects and versions in a temporary directory"]
+fn legacy_roundtrip() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tmp = tempfile::tempdir()?;
+    let mut count = 0;
+    let mut versions = 0;
+    let mut n = 0;
+    for path in library(root, false) {
+        let original = fs::read(&path)?;
+        let d = Doc::load(&path)?;
+        count += 1;
+        n += d.cues.len();
+        for old in d.versions() {
+            d.history_entry(&old)?;
+            versions += 1;
+        }
+        let clone = tmp.path().join(format!("{count}.yingziproj"));
+        atomic(&clone, &d.encoded()?)?;
+        let reopened = Doc::load(&clone)?;
+        assert_eq!(d.cues, reopened.cues);
+        assert_eq!(d.options, reopened.options);
+        assert_eq!(d.video, reopened.video);
+        assert_eq!(original, fs::read(&path)?);
+    }
+    println!("{count} active projects, {n} cues, {versions} snapshots");
     Ok(())
 }

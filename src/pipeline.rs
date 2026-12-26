@@ -18,12 +18,14 @@ use std::{
     time::SystemTime,
 };
 pub type Progress = Arc<dyn Fn(f32, String) + Send + Sync>;
+type Preview = Arc<dyn Fn(Vec<Cue>) + Send + Sync>;
 #[derive(Clone)]
 pub struct Runner {
     pub root: PathBuf,
     pub stop: Stop,
     pub engine: crate::inference::Engine,
     pub report: Progress,
+    pub preview: Option<Preview>,
     pub usage: Arc<Mutex<Usage>>,
     pub config: Value,
 }
@@ -34,6 +36,7 @@ impl Runner {
             stop: stop_flag(),
             engine: Default::default(),
             report,
+            preview: None,
             usage: Default::default(),
             config: api::settings(root)?,
         })
@@ -42,6 +45,10 @@ impl Runner {
         (self.report)(n, s.into())
     }
     fn infer(&self, kind: &str, p: &Doc, req: Value) -> Result<Value> {
+        let mut req = req;
+        if matches!(kind, "asr" | "align") && !text(&self.config, "align_model").is_empty() {
+            req["align_model"] = json!(api::model_path(&self.root, &self.config, "align_model"));
+        }
         self.engine.infer(
             &self.root,
             &self.stop,
@@ -91,7 +98,7 @@ pub fn identity(p: &Doc, root: &Path, config: &Value) -> Result<Value> {
             .into_owned()
     };
     Ok(
-        json!({"video":p.video,"size":m.len(),"mtime_ns":m.modified()?.duration_since(SystemTime::UNIX_EPOCH)?.as_nanos()as u64,"track":track(p),"language":p.options["language"],"context":text(&p.options,"context"),"asr_model":recog,"align_model":root.join("models/Qwen3-ForcedAligner-0.6B")}),
+        json!({"video":p.video,"size":m.len(),"mtime_ns":m.modified()?.duration_since(SystemTime::UNIX_EPOCH)?.as_nanos()as u64,"track":track(p),"language":p.options["language"],"context":text(&p.options,"context"),"asr_model":recog,"align_model":api::model_path(root,config,"align_model")}),
     )
 }
 fn matches_source(d: &Doc, f: &Value) -> bool {
@@ -407,6 +414,7 @@ impl Runner {
             ensure!(words.len() == rows.len(), "对齐返回的片段数量不完整");
             Ok(words)
         };
+        let mut last_preview = None;
         for group in missing.chunks(BATCH) {
             let rows = group.iter().map(|(_, r)| *r).collect::<Vec<_>>();
             let n = group[0].0 + 1;
@@ -441,6 +449,27 @@ impl Runner {
                 };
                 db.put("align", i, &words)?;
                 s.alignments[i] = Some(words);
+            }
+            if let Some(preview) = &self.preview {
+                if last_preview.is_none_or(|t: std::time::Instant| t.elapsed().as_secs() >= 1) {
+                    let n = s
+                        .records
+                        .iter()
+                        .zip(&s.alignments)
+                        .take_while(|(r, a)| {
+                            a.is_some() || r.as_ref().is_some_and(|r| r.text.is_empty())
+                        })
+                        .count();
+                    let partial = State {
+                        records: s.records[..n].to_vec(),
+                        alignments: s.alignments[..n].to_vec(),
+                        ..Default::default()
+                    };
+                    if let Ok(cues) = segment(&partial, &p.options) {
+                        preview(cues);
+                    }
+                    last_preview = Some(std::time::Instant::now());
+                }
             }
         }
         Ok(())
@@ -480,6 +509,14 @@ impl Runner {
                 ..Default::default()
             }
         };
+        if flag(&p.options, "bilingual", false) && text(&p.options, "language") != "Chinese" {
+            if text(&p.options, "translation_backend") == "online" {
+                Api::new(&self.config, api::LLM, self.usage.clone())
+                    .context("翻译接口未配置完整，已在识别前停止。请检查服务设置或只生成原文")?;
+            } else {
+                api::check_local(&self.root, &self.config)?;
+            }
+        }
         if online
             && !local_fallback
             && (s.spans.is_empty() || s.records.iter().any(Option::is_none))
@@ -495,7 +532,9 @@ impl Runner {
         if needs_model {
             ensure!(
                 self.root.join(".venv/Scripts/python.exe").is_file()
-                    && self.root.join("models/Qwen3-ForcedAligner-0.6B").is_dir(),
+                    && api::model_path(&self.root, &self.config, "align_model")
+                        .join("config.json")
+                        .is_file(),
                 "需要安装对齐模型和推理环境，请运行安装目录中的 setup-inference.cmd"
             );
             if (!online || local_fallback)
@@ -511,6 +550,9 @@ impl Runner {
             s.spans.len() == s.records.len() && s.records.len() == s.alignments.len(),
             "缓存片段数不匹配"
         );
+        for key in ["asr_model", "align_model", "translation_model"] {
+            p.options[key] = json!(api::model_path(&self.root, &self.config, key));
+        }
         p.status = "recognizing".into();
         p.save()?;
         if !wav.is_file() || wav.metadata()?.len() != s.audio_size || wav_duration(&wav).is_err() {
@@ -650,7 +692,13 @@ impl Runner {
             Api::new(&self.config, api::LLM, self.usage.clone())?
         } else {
             self.engine.release();
-            Api::local(&self.root, &self.config, &self.stop, self.usage.clone())?
+            Api::local(
+                &self.root,
+                &self.config,
+                text(&p.options, "device"),
+                &self.stop,
+                self.usage.clone(),
+            )?
         };
         if !proof {
             p.snapshot("翻译前")?;
@@ -709,6 +757,9 @@ impl Runner {
                     }
                     if !proof {
                         p.save()?;
+                        if let Some(preview) = &self.preview {
+                            preview(p.cues.clone());
+                        }
                     }
                     self.say(
                         done as f32 / rows.len() as f32,
@@ -734,6 +785,20 @@ impl Runner {
             }
             .into();
             p.save()?;
+            if p.status == "complete" {
+                for (mode, ext) in [
+                    ("translated", "srt"),
+                    ("bilingual", "srt"),
+                    ("bilingual", "vtt"),
+                ] {
+                    crate::formats::export(
+                        p,
+                        &p.cues,
+                        mode,
+                        &p.work().join(format!("{mode}.{ext}")),
+                    )?;
+                }
+            }
         }
         Ok(())
     }

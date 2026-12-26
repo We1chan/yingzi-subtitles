@@ -115,6 +115,16 @@ pub fn pick() -> Vec<PathBuf> {
                 "opus",
                 "ogg",
                 "wma",
+                "wmv",
+                "mpeg",
+                "mts",
+                "m2ts",
+                "ogv",
+                "3gp",
+                "3g2",
+                "mka",
+                "aif",
+                "aiff",
                 "yingziproj",
                 "srt",
             ],
@@ -170,6 +180,33 @@ impl Studio {
             return;
         }
         let key = |m, k| c.input_mut(|i| i.consume_key(m, k));
+        if !self.busy() {
+            if key(Modifiers::CTRL | Modifiers::SHIFT, Key::O) {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("映字工程", &["yingziproj"])
+                    .pick_file()
+                {
+                    self.attempt(|s| s.import(&p));
+                }
+                return;
+            }
+            let new = key(Modifiers::CTRL, Key::N);
+            if new || self.page == Page::Editor && key(Modifiers::CTRL | Modifiers::SHIFT, Key::S) {
+                self.attempt(|s| {
+                    s.flush()?;
+                    s.blank = new;
+                    s.rename_project = false;
+                    s.rename = if new {
+                        "未命名工程".into()
+                    } else {
+                        format!("{} 副本", name(&s.doc.as_ref().unwrap().path))
+                    };
+                    s.dialog = Dialog::Name;
+                    Ok(())
+                });
+                return;
+            }
+        }
         if self.page == Page::Editor && !self.busy() {
             if key(Modifiers::CTRL, Key::S) {
                 self.attempt(|s| {
@@ -803,7 +840,28 @@ impl Studio {
         } else {
             active
         };
-        if let Some(q) = cue {
+        let script = cue
+            .filter(|_| self.player.info.video && !self.player.playing && !response.dragged())
+            .map(|q| {
+                let mut q = q.clone();
+                q.start = 0.;
+                q.end = 1.;
+                // A pending translation can still be previewed as original text.
+                q.language.clear();
+                q.translation_error.clear();
+                crate::formats::burn_script(&[q], &self.mode, &self.opts, false)
+            })
+            .and_then(Result::ok);
+        let fallback = cue.cloned();
+        if let Some(id) = script.and_then(|s| self.player.caption.draw(&self.root, u.ctx(), s)) {
+            let w = (h * 16. / 9.).min(width);
+            painter.image(
+                id,
+                Rect::from_center_size(r.center(), vec2(w, w * 9. / 16.)),
+                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                WHITE,
+            );
+        } else if let Some(q) = fallback.as_ref() {
             let style = &self.opts["subtitle_style"];
             let scale = if self.player.info.video {
                 h / 720.
@@ -852,7 +910,12 @@ impl Studio {
                     "translation_size",
                 ));
             }
+            let padding = number(style, "padding", 10.).clamp(0., 40.) as f32 * scale;
+            let radius = number(style, "radius", 8.).clamp(0., 40.) as f32 * scale;
+            let spacing = number(style, "line_spacing", 5.).clamp(0., 40.) as f32 * scale;
             let mut y = sub.y;
+            let background = painter.add(Shape::Noop);
+            let mut bounds = Rect::NOTHING;
             for (line, col, size) in lines.into_iter().rev() {
                 let size = (scale * number(style, size, 30.).clamp(8., 120.) as f32).max(8.);
                 let font = if flag(style, "bold", true) {
@@ -868,13 +931,7 @@ impl Studio {
                     _ => -galley.size().x / 2.,
                 };
                 let pos = pos2(sub.x + dx, y - galley.size().y);
-                if opacity > 0. {
-                    painter.rect_filled(
-                        Rect::from_min_size(pos, galley.size()).expand(1.),
-                        1,
-                        color("background_color", Color32::BLACK).gamma_multiply(opacity),
-                    );
-                }
+                bounds = bounds.union(Rect::from_min_size(pos, galley.size()));
                 let shadow = scale * number(style, "shadow", 2.) as f32;
                 if shadow > 0. {
                     painter.galley_with_override_text_color(
@@ -899,7 +956,18 @@ impl Studio {
                     }
                 }
                 painter.galley(pos, galley, col);
-                y = pos.y - 1.;
+                y = pos.y - spacing;
+            }
+            if opacity > 0. && bounds.is_positive() {
+                painter.set(
+                    background,
+                    Shape::rect_filled(
+                        bounds.expand(padding),
+                        radius,
+                        color("background_color", Color32::from_rgb(33, 26, 23))
+                            .gamma_multiply(opacity * alpha),
+                    ),
+                );
             }
         }
         if response.dragged() && !self.busy() {
@@ -1140,7 +1208,7 @@ impl Studio {
                 {
                     self.undo(true);
                 }
-                for label in ["合并", "在播放头拆分", "重译所选"] {
+                for label in ["合并", "拆分字幕", "重译所选"] {
                     if u.add(quiet(label)).clicked() {
                         self.attempt(|s| s.selected_action(label));
                     }
@@ -1289,7 +1357,8 @@ impl Studio {
                         INK,
                     );
                 }
-                let issue = q.issue(i.checked_sub(1).map(|j| &self.cues()[j]));
+                let issues = q.issues(i.checked_sub(1).map(|j| &self.cues()[j]));
+                let issue = issues.first().copied().unwrap_or_default();
                 let (status, color) = if !issue.is_empty() {
                     (issue, WARN)
                 } else if dual && q.pending() {
@@ -1321,8 +1390,9 @@ impl Studio {
                     event = Some((i, m.shift, m.ctrl, response.double_clicked()));
                 }
                 response.clone().on_hover_text(format!(
-                    "{}\n{}",
+                    "{}\n{}  {}",
                     q.body("bilingual"),
+                    issues.join(" · "),
                     q.translation_error
                 ));
                 response.context_menu(|u| {

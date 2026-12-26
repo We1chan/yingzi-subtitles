@@ -37,7 +37,7 @@ def graph_supported():
         return False
 
 
-def load(kind, device):
+def load(kind, device, align_path=None):
     import torch
     if kind == "vad":
         from silero_vad import load_silero_vad
@@ -65,7 +65,7 @@ def load(kind, device):
             asr.model = CudaDecoder(asr.model, CUDA_CAPTURE_LOCK, budget)
         return asr
     if kind == "align":
-        return Qwen3ForcedAligner.from_pretrained(str(ROOT / "models/Qwen3-ForcedAligner-0.6B"), **options)
+        return Qwen3ForcedAligner.from_pretrained(str(align_path or ROOT / "models/Qwen3-ForcedAligner-0.6B"), **options)
     raise ValueError("未知推理请求")
 
 
@@ -157,6 +157,7 @@ def run_model(kind, model, audio, rows, req):
 class Session:
     def __init__(self):
         self.models = {}
+        self.align_path = None
         self.stats = {}
         self.pool = ThreadPoolExecutor(max_workers=2)
         self.prefetched = None
@@ -192,11 +193,16 @@ class Session:
             if k != keep and self.gpu(k) and budget() < 1024:
                 self.evict(k)
 
+    def load_model(self, kind, device):
+        if kind == "align" and self.align_path:
+            return load(kind, device, self.align_path)
+        return load(kind, device)
+
     def ensure(self, kind, cpu=False, speculative=False):
         import torch
         if kind not in LOAD_MIB:
             if kind not in self.models:
-                self.models[kind] = ("cpu", load(kind, "cpu"))
+                self.models[kind] = ("cpu", self.load_model(kind, "cpu"))
             return True
         if time.monotonic() < self.retry_gpu_at.get(kind, 0):
             cpu = True
@@ -216,7 +222,7 @@ class Session:
             return True
         self.evict(kind)
         try:
-            self.models[kind] = (target, load(kind, target))
+            self.models[kind] = (target, self.load_model(kind, target))
             return True
         except torch.cuda.OutOfMemoryError:
             if target != "cuda":
@@ -314,6 +320,12 @@ class Session:
     def dispatch(self, req):
         self.stats = {}
         kind, path = req["kind"], req.get("wav")
+        if kind in ("asr", "align"):
+            path_override = req.get("align_model") or None
+            if path_override != self.align_path:
+                self.evict("align")
+                self.align_path = path_override
+                self.retry_gpu_at.pop("align", None)
         cpu = req["device"] == "cpu"
         if cpu:
             for name in LOAD_MIB:
