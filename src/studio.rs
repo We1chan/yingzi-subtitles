@@ -97,7 +97,7 @@ pub enum Outcome {
     Reload,
     Notice(String),
     Preview(Vec<Cue>),
-    Created(String),
+    Created(String, Option<String>),
     Prepared(PathBuf),
 }
 pub struct Active {
@@ -105,6 +105,8 @@ pub struct Active {
     pub stop: Stop,
     pub usage: Arc<Mutex<Usage>>,
     pub since: Instant,
+    /// Start of the current progress range. Exporting begins a new one.
+    pub stage: Instant,
     pub progress: f32,
     pub message: String,
     pub batch: Option<usize>,
@@ -510,7 +512,7 @@ impl Studio {
                 self.open(p)
             }
             "srt" => {
-                let cues = formats::read_srt(path)?;
+                let (cues, notes) = formats::read_srt(path)?;
                 let media = self.doc.as_ref().context("请先导入媒体")?.video.clone();
                 ensure!(!media.as_os_str().is_empty(), "请先导入媒体，再导入 SRT");
                 let mut p = Doc::create(&self.root, &media, self.opts.clone())?;
@@ -519,7 +521,17 @@ impl Studio {
                 p.status = "edited".into();
                 p.options["export_mode"] = json!("original");
                 p.save()?;
-                self.open(p)
+                let count = p.cues.len();
+                self.open(p)?;
+                if !notes.is_empty() {
+                    // One entry, because the log only keeps the latest ones.
+                    self.info(format!("SRT 修正\n{}", notes.join("\n")));
+                    self.info(format!(
+                        "已导入 {count} 条字幕，自动修正 {} 处，明细见日志",
+                        notes.len()
+                    ));
+                }
+                Ok(())
             }
             _ => {
                 ensure!(
@@ -823,6 +835,9 @@ impl Studio {
         if old.text != q.text || old.translation != q.translation {
             q.translation_error.clear();
         }
+        if (old.start, old.end) != (q.start, q.end) {
+            q.estimated = false;
+        }
         if old != &q {
             q.reviewed = false;
         }
@@ -866,6 +881,7 @@ impl Studio {
             .collect::<Vec<_>>()
             .join(if c[i].language == "English" { " " } else { "" });
         c[i].end = c[end].end;
+        c[i].estimated = c[i..=end].iter().any(|q| q.estimated);
         c[i].set_source(txt);
         c.drain(i + 1..=end);
         self.apply(c)?;
@@ -977,6 +993,7 @@ impl Studio {
             stop: stop.clone(),
             usage: usage.clone(),
             since: Instant::now(),
+            stage: Instant::now(),
             progress: 0.,
             message: if test.is_some() {
                 "正在测试服务".into()
@@ -1039,6 +1056,7 @@ impl Studio {
             stop: r.stop.clone(),
             usage: r.usage.clone(),
             since: Instant::now(),
+            stage: Instant::now(),
             progress: 0.,
             message: "正在准备".into(),
             batch,
@@ -1077,6 +1095,7 @@ impl Studio {
                                             sidecar: true,
                                         },
                                         &r.stop,
+                                        &|n, s| r.say(n, s),
                                     )?;
                                 } else {
                                     formats::export(
@@ -1104,9 +1123,8 @@ impl Studio {
                     Action::Speakers(n) => Ok(Outcome::Preview(r.speakers(&p, n)?)),
                     Action::Rebuild => Ok(Outcome::Preview(resegment(&p)?)),
                     Action::Export(e, src) => {
-                        r.say(0.1, "正在编码片段");
-                        encode(&r.root, &p, &src, &e, &r.stop)?;
-                        Ok(Outcome::Created(e.target.display().to_string()))
+                        let note = encode(&r.root, &p, &src, &e, &r.stop, &|n, s| r.say(n, s))?;
+                        Ok(Outcome::Created(e.target.display().to_string(), note))
                     }
                     Action::Prepare => Ok(Outcome::Prepared(cache_copy(&r.root, &p, &r.stop)?)),
                 }
@@ -1220,6 +1238,9 @@ impl Studio {
                         partial = Some(rows);
                     }
                     Ok(Response::Progress(n, m)) => {
+                        if n < a.progress {
+                            a.stage = Instant::now();
+                        }
                         a.progress = n;
                         a.message = m;
                     }
@@ -1251,21 +1272,35 @@ impl Studio {
                         }
                         match result? {
                             Outcome::Notice(t) => self.info(t),
-                            Outcome::Reload => self.info(
-                                if self
+                            Outcome::Reload => {
+                                let estimated = self
+                                    .cues()
+                                    .iter()
+                                    .filter(|c| c.estimated && !c.reviewed)
+                                    .count();
+                                self.info(if a.batch.is_none() && estimated > 0 {
+                                    format!("处理完成，{estimated} 条字幕的时间为估算，请用「质量提示」筛选后核对")
+                                } else if self
                                     .doc
                                     .as_ref()
                                     .is_some_and(|p| p.status == "translation_partial")
                                 {
-                                    "部分译文待重试"
+                                    "部分译文待重试".into()
                                 } else {
-                                    "处理完成，工程已保存"
-                                },
-                            ),
+                                    "处理完成，工程已保存".into()
+                                })
+                            }
                             Outcome::Preview(v) => self.propose(v)?,
-                            Outcome::Created(path) => {
+                            Outcome::Created(path, note) => {
                                 self.last_output = Some(path.clone().into());
-                                self.info(format!("已导出 {path}"));
+                                if let Some(note) = note {
+                                    self.info(note);
+                                    self.info(format!(
+                                        "已导出 {path}（显卡编码失败，已改用 CPU，原因见日志）"
+                                    ));
+                                } else {
+                                    self.info(format!("已导出 {path}"));
+                                }
                                 if self.temporary.is_none() {
                                     self.edited();
                                 }

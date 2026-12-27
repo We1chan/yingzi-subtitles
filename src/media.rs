@@ -3,11 +3,11 @@ use anyhow::{bail, ensure, Context, Result};
 use eframe::egui;
 use std::{
     fs,
-    io::{Cursor, Read},
+    io::{BufRead, BufReader, Cursor, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -209,16 +209,40 @@ impl Drop for Process {
     }
 }
 pub fn execute(c: &mut Command, stop: &Stop) -> Result<()> {
+    execute_with(c.stdout(Stdio::null()), stop, &|_| {})
+}
+/// With a piped stdout, `report` receives the encoded seconds printed by
+/// FFmpeg's `-progress pipe:1`.
+fn execute_with(c: &mut Command, stop: &Stop, report: &dyn Fn(f64)) -> Result<()> {
     check(stop)?;
     let log = tempfile::tempfile()?;
     let mut p = Process(
-        c.stdout(Stdio::null())
-            .stderr(log.try_clone()?)
+        c.stderr(log.try_clone()?)
             .spawn()
             .context("无法启动 FFmpeg")?,
     );
+    let position = Arc::new(AtomicU64::new(0));
+    if let Some(out) = p.0.stdout.take() {
+        let position = position.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if let Some(t) = line
+                    .strip_prefix("out_time_us=")
+                    .and_then(|t| t.trim().parse().ok())
+                {
+                    position.store(t, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+    let mut last = 0;
     loop {
         check(stop)?;
+        let now = position.load(Ordering::Relaxed);
+        if now != last {
+            last = now;
+            report(now as f64 / 1e6);
+        }
         if let Some(status) = p.0.try_wait()? {
             if !status.success() {
                 use std::io::Seek;
@@ -341,7 +365,15 @@ pub struct Export {
     pub clip: bool,
     pub track: usize,
 }
-pub fn encode(root: &Path, doc: &Doc, src: &Path, e: &Export, stop: &Stop) -> Result<()> {
+/// Returns a note when the result was produced in another way than requested.
+pub fn encode(
+    root: &Path,
+    doc: &Doc,
+    src: &Path,
+    e: &Export,
+    stop: &Stop,
+    report: &dyn Fn(f32, String),
+) -> Result<Option<String>> {
     let target = &e.target;
     let suffix = ext(target);
     let video = suffix == "mp4";
@@ -389,13 +421,18 @@ pub fn encode(root: &Path, doc: &Doc, src: &Path, e: &Export, stop: &Stop) -> Re
     }
     let temp = work.path().join(format!("output.{suffix}"));
     let hw = text(opts, "encoder") != "cpu";
-    let encode_once = |gpu: bool| -> Result<()> {
+    let encode_once = |gpu: bool, label: &str| -> Result<()> {
+        report(0., label.into());
         let mut c = ff(root);
         c.current_dir(work.path())
+            .stdout(Stdio::piped())
             .args([
                 "-y",
                 "-v",
                 "error",
+                "-nostats",
+                "-progress",
+                "pipe:1",
                 "-abort_on",
                 "empty_output_stream",
                 "-ss",
@@ -513,15 +550,31 @@ pub fn encode(root: &Path, doc: &Doc, src: &Path, e: &Export, stop: &Stop) -> Re
         if video || suffix == "m4a" {
             c.args(["-movflags", "+faststart"]);
         }
-        execute(c.arg(&temp), stop)
+        execute_with(c.arg(&temp), stop, &|t| {
+            let n = (t / (end - e.start)).clamp(0., 0.99);
+            report(n as f32, format!("{label}  {:.0}%", n * 100.));
+        })
     };
+    let mut note = None;
     if video && hw {
-        if encode_once(true).is_err() {
+        if let Err(err) = encode_once(true, "正在用显卡编码") {
             check(stop)?;
-            encode_once(false)?;
+            // The CPU encoder writes to the same disk and cannot help here.
+            if err.to_string().contains("No space left") {
+                return Err(err);
+            }
+            encode_once(false, "显卡编码不可用，正在用 CPU 编码")?;
+            note = Some(format!("显卡编码失败，已改用 CPU。{err}"));
         }
     } else {
-        encode_once(false)?;
+        encode_once(
+            false,
+            if video {
+                "正在编码视频"
+            } else {
+                "正在编码音频"
+            },
+        )?;
     }
     ensure!(temp.metadata()?.len() > 0, "输出文件为空");
     check(stop)?;
@@ -532,7 +585,7 @@ pub fn encode(root: &Path, doc: &Doc, src: &Path, e: &Export, stop: &Stop) -> Re
         tmp.persist_noclobber(&side)?;
     }
     fs::rename(temp, target)?;
-    Ok(())
+    Ok(note)
 }
 
 const W: usize = 768;
@@ -625,6 +678,62 @@ pub fn caption_frame(root: &Path, script: &str) -> Result<egui::ColorImage> {
     ))
 }
 
+const PCM_RATE: u32 = 48000;
+#[derive(Default)]
+struct Clock {
+    samples: AtomicU64,
+    ended: AtomicBool,
+}
+/// Decoded stereo PCM. Counts the samples taken by the audio device, so the
+/// playhead follows what is heard instead of when FFmpeg was started.
+struct PcmStream {
+    chunks: mpsc::Receiver<Vec<i16>>,
+    chunk: std::vec::IntoIter<i16>,
+    silent: bool,
+    rate: u32,
+    clock: Arc<Clock>,
+}
+impl Iterator for PcmStream {
+    type Item = i16;
+    fn next(&mut self) -> Option<i16> {
+        if std::mem::take(&mut self.silent) {
+            return Some(0);
+        }
+        loop {
+            if let Some(s) = self.chunk.next() {
+                self.clock.samples.fetch_add(1, Ordering::Relaxed);
+                return Some(s);
+            }
+            match self.chunks.try_recv() {
+                Ok(chunk) => self.chunk = chunk.into_iter(),
+                // Fill a gap with whole silent frames to keep both channels in order.
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.silent = true;
+                    return Some(0);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.clock.ended.store(true, Ordering::Relaxed);
+                    return None;
+                }
+            }
+        }
+    }
+}
+impl rodio::Source for PcmStream {
+    fn current_frame_len(&self) -> Option<usize> {
+        Some(32768)
+    }
+    fn channels(&self) -> u16 {
+        2
+    }
+    fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
 pub struct Player {
     pub at: f64,
     pub speed: f32,
@@ -642,7 +751,8 @@ pub struct Player {
     stop: Stop,
     base: f64,
     since: Instant,
-    sink: Option<Arc<rodio::Sink>>,
+    clock: Option<Arc<Clock>>,
+    sink: Option<rodio::Sink>,
     device: Option<(rodio::OutputStream, rodio::OutputStreamHandle)>,
 }
 impl Player {
@@ -664,6 +774,7 @@ impl Player {
             stop: stop_flag(),
             base: 0.,
             since: Instant::now(),
+            clock: None,
             sink: None,
             device: None,
         }
@@ -684,6 +795,7 @@ impl Player {
         self.playing = false;
         self.frames = None;
         self.future = None;
+        self.clock = None;
         if let Some(s) = self.sink.take() {
             s.stop();
         }
@@ -736,9 +848,8 @@ impl Player {
                 self.device =
                     Some(rodio::OutputStream::try_default().context("无法打开音频输出设备")?);
             }
-            let sink = Arc::new(rodio::Sink::try_new(&self.device.as_ref().unwrap().1)?);
+            let sink = rodio::Sink::try_new(&self.device.as_ref().unwrap().1)?;
             sink.set_volume(self.volume);
-            sink.set_speed(self.speed);
             let mut c = ff(&self.root);
             let mut p = Process(
                 c.args(["-v", "error", "-ss", &at.to_string(), "-i"])
@@ -763,15 +874,21 @@ impl Player {
                     .stdout(Stdio::piped())
                     .spawn()?,
             );
-            self.sink = Some(sink.clone());
+            let (tx, chunks) = mpsc::sync_channel(5);
+            let clock = Arc::new(Clock::default());
+            sink.append(PcmStream {
+                chunks,
+                chunk: vec![].into_iter(),
+                silent: false,
+                rate: (PCM_RATE as f32 * self.speed) as u32,
+                clock: clock.clone(),
+            });
+            self.clock = Some(clock);
+            self.sink = Some(sink);
             thread::spawn(move || {
                 let mut pipe = p.0.stdout.take().unwrap();
                 let mut buf = [0; 9600];
                 while !stop.load(Ordering::Relaxed) {
-                    if sink.len() >= 5 {
-                        thread::sleep(Duration::from_millis(8));
-                        continue;
-                    }
                     let mut n = 0;
                     while n < buf.len() {
                         match pipe.read(&mut buf[n..]) {
@@ -779,17 +896,25 @@ impl Player {
                             Ok(k) => n += k,
                         }
                     }
+                    n -= n % 4;
                     if n == 0 {
                         break;
                     }
-                    let samples = buf[..n]
+                    let mut samples = buf[..n]
                         .as_chunks::<2>()
                         .0
                         .iter()
                         .copied()
                         .map(i16::from_le_bytes)
                         .collect::<Vec<_>>();
-                    sink.append(rodio::buffer::SamplesBuffer::new(2, 48000, samples));
+                    // Do not block, the device may stop reading at any time.
+                    while let Err(mpsc::TrySendError::Full(rest)) = tx.try_send(samples) {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        samples = rest;
+                        thread::sleep(Duration::from_millis(8));
+                    }
                 }
             });
         }
@@ -804,9 +929,27 @@ impl Player {
             if let Some(s) = &self.sink {
                 s.set_volume(self.volume);
             }
-            let elapsed = self.since.elapsed().as_secs_f64() * self.speed as f64;
-            self.at = self.base + elapsed;
-            if self.at >= self.until || elapsed > self.until - self.base + 1.0 {
+            if let Some(clock) = self.clock.clone() {
+                let ended = clock.ended.load(Ordering::Relaxed);
+                let heard = clock.samples.load(Ordering::Relaxed) / 2;
+                let at = self.base + heard as f64 / PCM_RATE as f64;
+                if at > self.at {
+                    self.at = at;
+                    self.since = Instant::now();
+                }
+                if ended {
+                    // The audio track may be shorter than the video.
+                    self.base = at;
+                    self.since = Instant::now();
+                    self.clock = None;
+                } else if self.since.elapsed() > Duration::from_secs(10) {
+                    self.pause();
+                }
+            } else {
+                let elapsed = self.since.elapsed().as_secs_f64() * self.speed as f64;
+                self.at = self.base + elapsed;
+            }
+            if self.at >= self.until {
                 self.at = self.until;
                 self.pause();
             }
@@ -839,5 +982,75 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.pause()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn stream(capacity: usize) -> (mpsc::SyncSender<Vec<i16>>, PcmStream) {
+        let (tx, chunks) = mpsc::sync_channel(capacity);
+        let stream = PcmStream {
+            chunks,
+            chunk: vec![].into_iter(),
+            silent: false,
+            rate: PCM_RATE,
+            clock: Default::default(),
+        };
+        (tx, stream)
+    }
+    #[test]
+    fn playback_clock_counts_only_real_samples() {
+        let (tx, mut s) = stream(2);
+        let clock = s.clock.clone();
+        let heard = || clock.samples.load(Ordering::Relaxed);
+        // Nothing decoded yet. Data arriving within a silent frame waits for the next one.
+        assert_eq!(s.next(), Some(0));
+        tx.send(vec![1, 2]).unwrap();
+        assert_eq!((s.next(), heard()), (Some(0), 0));
+        assert_eq!((s.next(), s.next(), heard()), (Some(1), Some(2), 2));
+        assert_eq!((s.next(), s.next(), heard()), (Some(0), Some(0), 2));
+        tx.send(vec![3, 4]).unwrap();
+        drop(tx);
+        assert_eq!(s.by_ref().collect::<Vec<_>>(), [3, 4]);
+        assert!(clock.ended.load(Ordering::Relaxed) && heard() == 4);
+    }
+    #[test]
+    #[ignore = "Requires an audio output device, plays silently"]
+    fn playhead_follows_the_device() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let ctx = egui::Context::default();
+        let mut p = Player::new(root);
+        p.open(&root.join("tests/fixtures/english.wav"), 0)?;
+        p.volume = 0.;
+        for speed in [1., 2.] {
+            p.speed = speed;
+            p.at = 2.;
+            p.play(p.info.duration)?;
+            let begin = Instant::now();
+            while p.at <= 2. && begin.elapsed() < Duration::from_secs(5) {
+                p.tick(&ctx);
+                thread::sleep(Duration::from_millis(2));
+            }
+            let (delay, from, start) = (begin.elapsed(), p.at, Instant::now());
+            while start.elapsed() < Duration::from_secs(2) {
+                p.tick(&ctx);
+                thread::sleep(Duration::from_millis(5));
+            }
+            let rate = (p.at - from) / start.elapsed().as_secs_f64();
+            println!("speed {speed}: first sound after {delay:?}, measured rate {rate:.3}");
+            assert!(p.playing && (rate / speed as f64 - 1.).abs() < 0.04);
+        }
+        // Playback stops at the requested end.
+        p.speed = 1.;
+        p.at = 1.;
+        p.play(1.5)?;
+        let begin = Instant::now();
+        while p.playing && begin.elapsed() < Duration::from_secs(5) {
+            p.tick(&ctx);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!p.playing && p.at == 1.5);
+        Ok(())
     }
 }

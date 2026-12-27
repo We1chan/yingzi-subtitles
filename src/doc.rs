@@ -144,6 +144,8 @@ pub struct Cue {
     // Kept under editor in v1 files so legacy Cue(**item) can still read them.
     #[serde(skip)]
     pub speaker: String,
+    #[serde(skip)]
+    pub estimated: bool,
 }
 impl Cue {
     pub fn new(start: f64, end: f64, text: &str, language: &str) -> Self {
@@ -184,6 +186,9 @@ impl Cue {
             issues.push("待重试");
         } else if self.pending() {
             issues.push("待翻译");
+        }
+        if self.estimated && !self.reviewed {
+            issues.push("时间待核对");
         }
         let t = self.end - self.start;
         let en = self.translation.is_empty() && self.language == "English";
@@ -299,6 +304,11 @@ impl Doc {
                 if let Some(n) = v.get(&ms(c.start).to_string()).and_then(Value::as_str) {
                     c.speaker = n.to_owned()
                 }
+            }
+        }
+        if let Some(v) = p.editor["rust_estimated"].as_array() {
+            for c in &mut p.cues {
+                c.estimated = v.contains(&json!(ms(c.start)));
             }
         }
         Ok(p)
@@ -421,6 +431,17 @@ impl Doc {
             .map(|c| (ms(c.start).to_string(), c.speaker.as_str()))
             .collect();
         p["editor"]["rust_speakers"] = json!(speakers);
+        let estimated: Vec<_> = self
+            .cues
+            .iter()
+            .filter(|c| c.estimated)
+            .map(|c| ms(c.start))
+            .collect();
+        if !estimated.is_empty() {
+            p["editor"]["rust_estimated"] = json!(estimated);
+        } else if let Some(editor) = p["editor"].as_object_mut() {
+            editor.remove("rust_estimated");
+        }
         Ok(serde_json::to_vec(&p)?)
     }
     pub fn save(&self) -> Result<()> {

@@ -2,7 +2,45 @@ use crate::{doc::*, timeline::guess};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::{fmt::Write, fs, path::Path};
-pub fn read_srt(p: &Path) -> Result<Vec<Cue>> {
+/// Fix what other editors tolerate and describe every change.
+fn repair(mut cues: Vec<Cue>) -> (Vec<Cue>, Vec<String>) {
+    let mut notes = vec![];
+    cues.retain(|c| {
+        let keep = !c.text.trim().is_empty();
+        if !keep {
+            notes.push(format!("{}  移除空字幕", stamp(c.start)));
+        }
+        keep
+    });
+    if !cues.is_sorted_by_key(|c| ms(c.start)) {
+        cues.sort_by_key(|c| ms(c.start));
+        notes.push("按开始时间重新排序".into());
+    }
+    let mut out: Vec<Cue> = Vec::with_capacity(cues.len());
+    for mut c in cues {
+        let at = stamp(c.start);
+        if ms(c.end) <= ms(c.start) {
+            c.end = c.start + 1.;
+            notes.push(format!("{at}  结束时间无效，改为显示 1 秒"));
+        }
+        match out.last_mut() {
+            Some(p) if ms(c.start) == ms(p.start) => {
+                p.text = format!("{}\n{}", p.text, c.text);
+                p.end = p.end.max(c.end);
+                notes.push(format!("{at}  合并同时出现的字幕"));
+                continue;
+            }
+            Some(p) if ms(c.start) < ms(p.end) => {
+                p.end = c.start;
+                notes.push(format!("{}  提前结束，避免与下一条重叠", stamp(p.start)));
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    (out, notes)
+}
+pub fn read_srt(p: &Path) -> Result<(Vec<Cue>, Vec<String>)> {
     let bytes = fs::read(p)?;
     let encoding = encoding_rs::Encoding::for_bom(&bytes)
         .map(|x| x.0)
@@ -82,6 +120,7 @@ pub fn read_srt(p: &Path) -> Result<Vec<Cue>> {
             guess(&body),
         ));
     }
+    let (mut out, notes) = repair(out);
     ensure!(!out.is_empty(), "空字幕");
     let combined = out
         .iter()
@@ -96,7 +135,7 @@ pub fn read_srt(p: &Path) -> Result<Vec<Cue>> {
         c.language = lang.to_string();
     }
     validate(&out)?;
-    Ok(out)
+    Ok((out, notes))
 }
 fn color(s: &str, alpha: u8) -> String {
     let rgb = u32::from_str_radix(s.trim_start_matches('#'), 16).unwrap_or(0xffffff);

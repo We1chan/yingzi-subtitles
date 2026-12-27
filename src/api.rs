@@ -10,7 +10,10 @@ use std::{
     collections::BTreeMap,
     io::Read,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -341,11 +344,14 @@ pub struct Api {
     next: Mutex<Instant>,
     pub usage: Arc<Mutex<Usage>>,
     prices: [f64; 3],
+    outages: AtomicUsize,
     pub parallel: usize,
     pub batch: usize,
     _server: Option<Mutex<Process>>,
 }
 
+const OUTAGE_LIMIT: usize = 3;
+/// Stops the whole job, not only the current request.
 #[derive(Debug)]
 pub struct Global(pub String);
 impl std::fmt::Display for Global {
@@ -392,6 +398,7 @@ impl Api {
             usage,
             prices: ["per_minute", "per_million_in", "per_million_out"]
                 .map(|p| number(&v["rust_prices"], p, 0.)),
+            outages: AtomicUsize::new(0),
             parallel: number(&opts, "concurrency", if k == ASR { 4. } else { 2. })
                 .clamp(1., if k == ASR { 8. } else { 4. }) as usize,
             batch: number(&opts, "batch_size", 10.).clamp(1., 20.) as usize,
@@ -482,6 +489,7 @@ impl Api {
                         next: Mutex::new(Instant::now()),
                         usage,
                         prices: [0.; 3],
+                        outages: AtomicUsize::new(0),
                         parallel: slots,
                         batch: 1,
                         _server: Some(Mutex::new(p)),
@@ -498,6 +506,7 @@ impl Api {
         audio: f64,
         make: impl Fn() -> reqwest::blocking::RequestBuilder,
     ) -> Result<Value> {
+        let mut cause = String::new();
         for attempt in 0..3 {
             let rpm = number(
                 &self.opts,
@@ -533,9 +542,17 @@ impl Api {
                 self.usage.lock().unwrap().diagnostics.push(json!({"at":chrono::Utc::now().timestamp(),"stage":if audio>0.{"speech"}else{"chat"},"attempt":attempt+1,"status":status,"audio_seconds":audio,"elapsed_ms":started.elapsed().as_millis()}));
             }
             let mut delay = 1 << attempt;
+            // Name the cause without the address or any response content.
+            cause = match &r {
+                Ok(resp) => format!("服务返回 HTTP {}", resp.status().as_u16()),
+                Err(e) if e.is_connect() => "无法连接服务".into(),
+                Err(e) if e.is_timeout() => "请求超时".into(),
+                Err(_) => "网络请求中断".into(),
+            };
             if let Ok(resp) = r {
                 let status = resp.status().as_u16();
                 if resp.status().is_success() {
+                    self.outages.store(0, Ordering::Relaxed);
                     let mut b = Vec::new();
                     resp.take(4_194_305).read_to_end(&mut b)?;
                     ensure!(b.len() <= 4_194_304, "接口响应过大");
@@ -584,7 +601,14 @@ impl Api {
                 wait(stop, Instant::now() + Duration::from_secs(delay))?;
             }
         }
-        bail!("请求失败，已尝试 3 次")
+        // Give up early during an outage instead of retrying every subtitle.
+        if self.outages.fetch_add(1, Ordering::Relaxed) + 1 >= OUTAGE_LIMIT {
+            return Err(Global(format!(
+                "{cause}，连续 {OUTAGE_LIMIT} 个请求失败，已暂停。完成的部分已保存，恢复后可继续处理"
+            ))
+            .into());
+        }
+        bail!("{cause}，已尝试 3 次")
     }
     pub fn speech(
         &self,

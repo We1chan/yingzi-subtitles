@@ -149,10 +149,16 @@ fn real_export() -> Result<()> {
             sidecar: true,
             track: 0,
         };
-        encode(root, &d, &v, &export, &stop)?;
+        let seen = std::cell::RefCell::new(Vec::new());
+        encode(root, &d, &v, &export, &stop, &|n, _| {
+            seen.borrow_mut().push(n)
+        })?;
+        let seen = seen.into_inner();
+        assert!(seen.len() > 1 && seen.is_sorted() && seen[seen.len() - 1] > 0.5);
         let info = probe(root, &target)?;
         assert!((info.duration - 2.).abs() < 0.1);
-        let c = formats::read_srt(&target.with_extension("srt"))?;
+        let (c, notes) = formats::read_srt(&target.with_extension("srt"))?;
+        assert!(notes.is_empty());
         assert_eq!((c[0].start, c[0].end, c[1].end), (0., 0.75, 2.));
         assert_eq!(fs::read(&v)?, original);
     }
@@ -382,6 +388,163 @@ fn mock_providers_and_encrypted_settings() -> Result<()> {
 }
 
 #[test]
+fn gpu_encoding_failure_is_explained() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tmp = tempfile::tempdir()?;
+    let src = tmp.path().join("small.mp4");
+    let stop = stop_flag();
+    // Below the minimum frame size of NVENC, so it fails with or without a GPU.
+    execute(
+        ff(root)
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("color=c=blue:s=96x48:r=24:d=1")
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&src),
+        &stop,
+    )?;
+    let mut d = Doc::create(tmp.path(), &src, json!({}))?;
+    d.cues = vec![Cue::new(0., 1., "Hi", "English")];
+    let mut labels = Vec::new();
+    for encoder in ["nvenc", "cpu"] {
+        d.options["video_export"] = json!({"encoder":encoder});
+        let target = tmp.path().join(format!("{encoder}.mp4"));
+        let export = Export {
+            start: 0.,
+            end: 1.,
+            target: target.clone(),
+            mode: "original".into(),
+            burn: true,
+            sidecar: false,
+            clip: false,
+            track: 0,
+        };
+        let seen = std::cell::RefCell::new(Vec::new());
+        let note = encode(root, &d, &src, &export, &stop, &|_, s| {
+            seen.borrow_mut().push(s)
+        })?;
+        assert!(target.is_file());
+        assert_eq!(note.is_some(), encoder == "nvenc", "{note:?}");
+        labels.extend(seen.into_inner());
+    }
+    assert!(labels.iter().any(|s| s.contains("正在用 CPU 编码")));
+    Ok(())
+}
+
+#[test]
+fn failed_alignment_is_estimated_and_marked() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let native = root.join("runtime-native/inference");
+    for dir in [
+        &native,
+        &root.join("models/Qwen3-ASR-1.7B"),
+        &root.join("models/align"),
+    ] {
+        fs::create_dir_all(dir)?;
+    }
+    for name in [
+        "yingzi_torch.dll",
+        "torch_cpu.dll",
+        "c10.dll",
+        "onnxruntime.dll",
+        "silero_vad.onnx",
+    ] {
+        fs::write(native.join(name), "")?;
+    }
+    fs::write(root.join("models/align/config.json"), "{}")?;
+    let built = cmd("rustc")
+        .arg("--edition=2021")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/worker.rs"))
+        .arg("-o")
+        .arg(native.join("yingzi-infer.exe"))
+        .status()?;
+    assert!(built.success());
+    let src = root.join("audio.wav");
+    execute(
+        ff(Path::new(env!("CARGO_MANIFEST_DIR")))
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("anullsrc=r=16000:cl=mono:d=9")
+            .arg(&src),
+        &stop_flag(),
+    )?;
+    let mut d = Doc::create(
+        root,
+        &src,
+        json!({"recognition_backend":"qwen","language":"Chinese","bilingual":false,"device":"cpu"}),
+    )?;
+    let mut runner = Runner::new(root, Arc::new(|_, _| {}))?;
+    runner.config = json!({"align_model":root.join("models/align")});
+    runner.generate(&mut d, false, false)?;
+    let check = |d: &Doc| {
+        let rows: Vec<_> = d
+            .cues
+            .iter()
+            .map(|c| (c.text.as_str(), c.estimated))
+            .collect();
+        assert_eq!(rows, [("好的。", false), ("气温25℃。", true)]);
+    };
+    check(&d);
+    let mut d = Doc::load(&d.path)?;
+    check(&d);
+    assert_eq!(d.status, "complete");
+    assert!(resegment(&d)?[1].estimated);
+    // The marker is dropped from the project once no cue needs it.
+    d.cues[1].estimated = false;
+    d.save()?;
+    assert!(Doc::load(&d.path)?.editor["rust_estimated"].is_null());
+    Ok(())
+}
+
+#[test]
+fn outage_stops_translation_and_keeps_finished_rows() -> Result<()> {
+    use crate::api::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    let tmp = tempfile::tempdir()?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let base = format!("http://{}/v1", listener.local_addr()?);
+    // Answers one request, then the service disappears.
+    let mock = std::thread::spawn(move || -> Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        drop(listener);
+        let mut r = BufReader::new(&stream);
+        let (mut line, mut len) = (String::new(), 0);
+        while r.read_line(&mut line)? > 0 && line != "\r\n" {
+            if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                len = n.trim().parse()?;
+            }
+            line.clear();
+        }
+        r.read_exact(&mut vec![0; len])?;
+        let content = json!({"translations":[{"id":1,"text":"完成"}]}).to_string();
+        let body = json!({"choices":[{"message":{"content":content}}]}).to_string();
+        write!(stream,"HTTP/1.1 200 Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())?;
+        Ok(())
+    });
+    let mut d = Doc::create(
+        tmp.path(),
+        &silent_wav(tmp.path())?,
+        json!({"translation_backend":"online"}),
+    )?;
+    d.cues = (0..40)
+        .map(|i| Cue::new(i as f64, i as f64 + 0.9, &format!("Line {i}"), "English"))
+        .collect();
+    let mut runner = Runner::new(tmp.path(), Arc::new(|_, _| {}))?;
+    let mut v = json!({ASR:{}});
+    v[LLM] = json!({"base_url":base,"model":"unit","timeout":5,"requests_per_minute":0,"batch_size":1,"concurrency":1});
+    runner.config = prepared(&v, &[String::new(), "local-test-secret".into()])?;
+    let error = runner.translate(&mut d, &[], false).unwrap_err();
+    mock.join().unwrap()?;
+    assert!(error.is::<Global>());
+    assert!(error.to_string().contains("无法连接服务"), "{error}");
+    // One success and three failed rows with three attempts each.
+    assert_eq!(runner.usage.lock().unwrap().calls, 10);
+    let saved = Doc::load(&d.path)?;
+    assert_eq!(saved.cues[0].translation, "完成");
+    assert_eq!(saved.cues.iter().filter(|c| c.pending()).count(), 39);
+    Ok(())
+}
+
+#[test]
 fn missing_online_checkpoint_never_starts_a_new_request() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let src = silent_wav(tmp.path())?;
@@ -582,7 +745,29 @@ fn subtitle_markup_and_boundaries() -> Result<()> {
     let p = tmp.path().join("in.srt");
     let a = "1\r00:00:00,000 --> 00:00:01,000\r<b>X&amp;Y</b><br />&#x4E2D;";
     fs::write(&p, a)?;
-    assert_eq!(formats::read_srt(&p)?[0].text, "X&Y\n中");
+    assert_eq!(formats::read_srt(&p)?.0[0].text, "X&Y\n中");
+    // Overlaps, blanks, order and simultaneous lines are fixed and reported.
+    fs::write(
+        &p,
+        "1\n00:00:04,000 --> 00:00:06,000\nC\n\n2\n00:00:00,000 --> 00:00:03,000\nA\n\n\
+         3\n00:00:02,000 --> 00:00:04,000\nB\n\n4\n00:00:02,000 --> 00:00:03,500\nB2\n\n\
+         5\n00:00:07,000 --> 00:00:08,000\n<i></i>\n\n6\n00:00:09,000 --> 00:00:09,000\nD",
+    )?;
+    let (cues, notes) = formats::read_srt(&p)?;
+    let rows: Vec<_> = cues
+        .iter()
+        .map(|c| (ms(c.start), ms(c.end), c.text.as_str()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (0, 2000, "A"),
+            (2000, 4000, "B\nB2"),
+            (4000, 6000, "C"),
+            (9000, 10000, "D")
+        ]
+    );
+    assert_eq!(notes.len(), 5);
     for bad in [
         format!("{a}\r00:00:01,200 --> 00:00:01,300\rA"),
         format!("{a}\0"),
@@ -666,7 +851,7 @@ fn mp4_track_selection_and_cropped_ass() -> Result<()> {
         sidecar: false,
         track: 0,
     };
-    encode(root, &d, &src, &e, &stop)?;
+    encode(root, &d, &src, &e, &stop, &|_, _| {})?;
     let out = probe(root, &target)?;
     assert_eq!(
         out.audio.iter().map(|a| a.0.as_str()).collect::<Vec<_>>(),
@@ -749,5 +934,102 @@ fn legacy_roundtrip() -> Result<()> {
         assert_eq!(original, fs::read(&path)?);
     }
     println!("{count} active projects, {n} cues, {versions} snapshots");
+    Ok(())
+}
+
+/// Loopback transcription service. Replies after `delay` with the status and
+/// text chosen from the uploaded WAV. Runs until the test process exits.
+fn mock_speech(
+    delay: std::time::Duration,
+    reply: impl Fn(&[u8]) -> (u16, String) + Send + Sync + 'static,
+) -> Result<serde_json::Value> {
+    use crate::api::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let base = format!("http://{}/v1", listener.local_addr()?);
+    let reply = Arc::new(reply);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let reply = reply.clone();
+            std::thread::spawn(move || -> Result<()> {
+                let mut r = BufReader::new(&stream);
+                let (mut line, mut len) = (String::new(), 0);
+                while r.read_line(&mut line)? > 0 && line != "\r\n" {
+                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = n.trim().parse()?;
+                    }
+                    line.clear();
+                }
+                let mut data = vec![0; len];
+                r.read_exact(&mut data)?;
+                let start = data.windows(4).position(|b| b == b"RIFF").unwrap();
+                let size = u32::from_le_bytes(data[start + 4..start + 8].try_into()?) as usize;
+                let (status, text) = reply(&data[start..start + 8 + size]);
+                std::thread::sleep(delay);
+                let body = json!({"text":text}).to_string();
+                write!(stream,"HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())?;
+                Ok(())
+            });
+        }
+    });
+    let mut v = json!({LLM:{}});
+    v[ASR] = json!({"base_url":base,"model":"unit","timeout":30,"concurrency":4});
+    prepared(&v, &["local-test-secret".into(), String::new()])
+}
+
+#[test]
+#[ignore = "Requires local models and fixtures, uses a loopback transcription service"]
+fn online_alignment_overlaps_and_resumes() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tmp = tempfile::tempdir()?;
+    prepare_benchmark_audio(root, tmp.path(), &root.join("tests/fixtures/chinese.wav"))?;
+    let mut run = Runner::new(root, Arc::new(|_, _| {}))?;
+    let project = |backend: &str| {
+        Doc::create(
+            tmp.path(),
+            &tmp.path().join("repeat.wav"),
+            json!({"track":0,"device":"auto","recognition_backend":backend,"language":"Chinese","bilingual":false}),
+        )
+    };
+    let state = |d: &Doc| -> Result<State> {
+        Ok(serde_json::from_value(read_json(
+            &d.cache().join("state.json"),
+        )?)?)
+    };
+    let mut local = project("local")?;
+    run.generate(&mut local, false, false)?;
+    let expected = state(&local)?;
+    let line = expected.records[0].as_ref().unwrap().text.clone();
+    assert_eq!(expected.records.len(), 12);
+
+    // One segment is rejected, then the account is refused before it is retried.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    run.config = mock_speech(std::time::Duration::from_millis(150), move |_| {
+        match count.fetch_add(1, Ordering::Relaxed) + 1 {
+            7 => (400, String::new()),
+            10 => (401, String::new()),
+            _ => (200, line.clone()),
+        }
+    })?;
+    let mut online = project("online")?;
+    assert!(run
+        .generate(&mut online, false, false)
+        .unwrap_err()
+        .is::<crate::api::Global>());
+    let partial = state(&online)?;
+    let missing = partial.records.iter().filter(|r| r.is_none()).count();
+    assert!((2..=6).contains(&missing));
+    // Finished rows were aligned during recognition and survive the failure.
+    assert!(partial.alignments[..4].iter().all(Option::is_some));
+
+    let before = calls.load(Ordering::Relaxed);
+    run.generate(&mut online, true, false)?;
+    assert_eq!(calls.load(Ordering::Relaxed) - before, missing);
+    let done = state(&online)?;
+    assert_eq!(json!(done.records), json!(expected.records));
+    assert_eq!(json!(done.alignments), json!(expected.alignments));
+    assert_eq!(online.cues, local.cues);
     Ok(())
 }

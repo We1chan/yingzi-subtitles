@@ -14,6 +14,7 @@
 #include <onnxruntime_cxx_api.h>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <optional>
 #include <vector>

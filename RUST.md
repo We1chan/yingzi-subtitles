@@ -24,7 +24,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\setup-inference.
 
 ### 连续处理和内存
 
-同一窗口的队列、重新识别和后续工程共用原生进程。提取音频时预热人声检测模型。自动模式下每批最多四段，长片段每批最多两段，CPU 模式逐段处理。适合的 CUDA 批次会复用解码计算图。显存不足时会先释放其他模型，自动模式遇到显存分配失败时可回退到 CPU。
+同一窗口的队列、重新识别和后续工程共用原生进程。提取音频时预热人声检测模型。自动模式下识别每批最多四段，CPU 模式逐段处理。人声检测同时扫描最多四个五分钟区间。在线识别等待网络时，本机会提前对齐已返回的片段。适合的 CUDA 批次会复用解码计算图。显存不足时会先释放其他模型并缩小批次，自动模式遇到显存分配失败时可回退到 CPU。
 
 空闲约三分钟后自动释放模型，也可在「服务设置」手动释放。开始本机翻译前会释放语音推理进程。旧引擎完成的字幕和工程仍可编辑，未完成的旧断点需要重新生成。日语按字符对齐，韩语按空格分词，时间轴可能与旧工程不同。
 
@@ -44,13 +44,18 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\setup-inference.
 
 识别及对齐按段写入工作目录的 `.pipeline/segments.sqlite3`，阶段边界另存 state.json。恢复校验媒体路径、大小、修改时间、音轨、语言、提示词及模型。使用「继续上次处理」复用匹配片段。「重新生成」会开启新的工作目录，选择在线服务时可能再次收费。原媒体暂时不可用时，匹配的缓存 WAV 可用于校对，原视频导出需要重新关联媒体。
 
+个别片段的对齐结果无法使用时，映字按文字长度估算时间并继续处理。对应字幕显示「时间待核对」，可用「质量提示」筛选，调整时间或标记已校对后提示消失。标记保存在 editor.rust_estimated。只有标点或符号的片段不生成字幕。
+
+在线识别或翻译连续 3 个请求失败时，任务会暂停并显示原因，已完成的部分保留，恢复后可继续处理。
+
 取消运行中的推理会关闭当前进程，下一次任务重新启动。已经写入检查点的结果可恢复，尚未返回的批次需要重算。
 
 ## 设置与导出细节
 
 - 服务设置支持选择本机对齐模型目录和 GGUF 翻译文件，下载默认组件或释放模型内存。切换对齐模型后，恢复生成需要匹配新配置的缓存。切换识别或翻译后端时，请在生成页确认当前工程的方式。
 - 识别接口使用 /audio/transcriptions，翻译与 AI 校对使用 /chat/completions。密钥按当前 Windows 用户加密并绑定接口地址。清除密钥后需点击保存。相同地址下的识别服务可复用翻译密钥。测试识别发送 1 秒静音，测试翻译发送固定英文短句，两者均可能计费。
-- 合成 MP4 时可选 H.264 或 HEVC、CPU 或 NVENC、编码速度、分辨率、跟随源文件码率、固定码率或恒定质量。体积为估算值。自动音频模式直接保留兼容音轨，其他音轨转为 AAC。可选单条或全部音轨、采样率和声道。切片使用所选音轨重新编码，以便按设定时间裁剪。
+- 导入 SRT 时会移除空条目、按时间排序、合并同时出现的字幕，并修正重叠和无效的结束时间。改动逐条写入日志，原文件不变。
+- 合成 MP4 时可选 H.264 或 HEVC、CPU 或 NVENC、编码速度、分辨率、跟随源文件码率、固定码率或恒定质量。体积为估算值。显卡编码失败时改用 CPU，完成后会提示，原因写入日志。自动音频模式直接保留兼容音轨，其他音轨转为 AAC。可选单条或全部音轨、采样率和声道。切片使用所选音轨重新编码，以便按设定时间裁剪。
 - 字幕可调整字体、原译文颜色与字号、描边、阴影、底板内边距、圆角、行距、旋转和位置。局部合成只用于适合下半幅渲染的短字幕，其余情况自动使用完整画面。ASS 底板根据文本估算宽度，特殊字体可能有差异。
 
 ## 工程维护
@@ -81,7 +86,7 @@ cargo test --release --locked
 cargo test --release --locked -- --include-ignored --test-threads=1 --nocapture
 ~~~
 
-最后一条命令需本机模型及测试音频，也会只读检查工程库的已完成缓存。本机测速另可单独执行 `cargo test --release --locked local_benchmark -- --ignored --nocapture --test-threads=1`。默认需要 `tests/fixtures/chinese.wav` 和 `tests/fixtures/english.wav`。也可将 `YINGZI_BENCH` 设为 `media`，将 `YINGZI_BENCH_MEDIA` 设为本地音视频文件的完整路径，单独测试自己的素材。每次都使用新建的临时工程。
+最后一条命令需本机模型、测试音频和音频输出设备，也会只读检查工程库的已完成缓存。本机测速另可单独执行 `cargo test --release --locked local_benchmark -- --ignored --nocapture --test-threads=1`。默认需要 `tests/fixtures/chinese.wav` 和 `tests/fixtures/english.wav`。也可将 `YINGZI_BENCH` 设为 `media`，将 `YINGZI_BENCH_MEDIA` 设为本地音视频文件的完整路径，单独测试自己的素材。每次都使用新建的临时工程。
 
 设置环境变量 YINGZI_METRICS=1 可记录推理设备、解码路径和请求耗时。启动前设置 YINGZI_NATIVE_EAGER=1 可关闭 CUDA Graph。网络测试只使用本机回环模拟服务及测试密钥。可用 `yingzi.exe --preview 路径.png editor normal` 在临时目录渲染演示工程。页面参数有 home、generate、editor、edit、export、clip、settings 和 queue，最后一个参数选择 normal 或 small。
 

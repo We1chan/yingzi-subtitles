@@ -19,6 +19,7 @@ struct Backend {
     library: Library,
     vocab: Option<Tokenizer>,
     align_vocab: Option<(PathBuf, Tokenizer)>,
+    batch: usize,
 }
 impl Backend {
     fn load() -> Result<Self> {
@@ -31,6 +32,7 @@ impl Backend {
             library,
             vocab: None,
             align_vocab: None,
+            batch: 4,
         })
     }
     fn call(&self, req: Value, pcm: &[f32]) -> Result<Value> {
@@ -59,9 +61,24 @@ impl Backend {
         let mut pcm = Vec::new();
         let num = |x: &Value| x.as_f64().context("时间无效");
         if kind == "vad" {
-            src.read(num(&req["start"])?, num(&req["end"])?, &mut pcm)?;
-            let prob: Vec<f64> = serde_json::from_value(self.call(req, &pcm)?)?;
-            return Ok(json!(audio::speech(&prob, pcm.len())));
+            let ranges: Vec<(f64, f64)> = serde_json::from_value(req["ranges"].clone())?;
+            ensure!(
+                !ranges.is_empty() && ranges.len() <= 4,
+                "人声检测应包含 1 到 4 个区间"
+            );
+            let lengths = ranges
+                .iter()
+                .map(|&(a, b)| src.read(a, b, &mut pcm))
+                .collect::<Result<Vec<_>>>()?;
+            let data = self.call(json!({"kind":kind,"lengths":lengths}), &pcm)?;
+            let prob: Vec<Vec<f64>> = serde_json::from_value(data)?;
+            ensure!(prob.len() == lengths.len(), "人声检测结果不完整");
+            let spans: Vec<_> = prob
+                .iter()
+                .zip(lengths)
+                .map(|(p, n)| audio::speech(p, n))
+                .collect();
+            return Ok(json!(spans));
         }
         if kind == "speaker" {
             let ranges: Vec<(f64, f64)> = serde_json::from_value(req["intervals"].clone())?;
@@ -128,9 +145,10 @@ impl Backend {
         };
         // Match Qwen's padding boundaries. The mel frame at the right edge
         // depends on the longest waveform in the batch, even when later masked.
-        let limit = if req["device"] == "cpu" {
+        // Alignment is a single pass and gains little from larger long batches.
+        let mut limit = if req["device"] == "cpu" {
             1
-        } else if lengths.iter().any(|&n| n > 16 * audio::RATE) {
+        } else if kind == "align" && lengths.iter().any(|&n| n > 16 * audio::RATE) {
             2
         } else {
             4
@@ -138,7 +156,9 @@ impl Backend {
         let mut offset = 0;
         let mut ids = Vec::<Vec<u32>>::new();
         let mut modes = vec![];
-        for (lens, prompts) in lengths.chunks(limit).zip(tokens.chunks(limit)) {
+        while ids.len() < lengths.len() {
+            let rows = ids.len()..lengths.len().min(ids.len() + limit.min(self.batch));
+            let (lens, prompts) = (&lengths[rows.clone()], &tokens[rows]);
             let end = offset + lens.iter().sum::<usize>();
             let mut response = self.call(
                 json!({
@@ -146,19 +166,27 @@ impl Backend {
                 }),
                 &pcm[offset..end],
             )?;
+            // The library declined this batch without a result. After running
+            // out of memory, later requests keep the smaller size as well.
+            if let Some(n) = response["retry"].as_u64() {
+                limit = (n as usize).max(1);
+                if response["oom"] == true && limit < lens.len() {
+                    self.batch = limit;
+                }
+                continue;
+            }
             offset = end;
             stats["device"] = response["device"].take();
             modes.push(response["graph"].take());
-            ids.extend(serde_json::from_value::<Vec<Vec<u32>>>(
-                response["ids"].take(),
-            )?);
+            let data: Vec<Vec<u32>> = serde_json::from_value(response["ids"].take())?;
+            ensure!(data.len() == lens.len(), "模型返回的片段数不匹配");
+            ids.extend(data);
         }
         stats["graph"] = json!(modes);
-        ensure!(ids.len() == rows.len(), "模型返回的片段数不匹配");
         if kind == "asr" {
             let vocab = self.vocab.as_ref().unwrap();
             let data: Vec<_> = ids.iter().map(|v| vocab.transcript(v, language)).collect();
-            Ok(json!({"rows":data,"aligned":null}))
+            Ok(json!(data))
         } else {
             let times = units
                 .into_iter()

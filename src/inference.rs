@@ -1,6 +1,6 @@
 //! One local inference session per application. Each request gets its own cancellation flag.
 use crate::media::{check, cmd, Process, Stop};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::Value;
 use std::{
     io::{BufRead, BufReader, Write},
@@ -77,10 +77,7 @@ impl Engine {
         mut req: Value,
     ) -> Result<Value> {
         check(stop)?;
-        let mut slot = self
-            .0
-            .lock()
-            .map_err(|_| anyhow::anyhow!("推理进程锁定失败"))?;
+        let mut slot = self.0.lock().map_err(|_| anyhow!("推理进程锁定失败"))?;
         check(stop)?;
         // Only put the worker back after reading a complete response. Cancellation,
         // broken pipes and invalid JSON must not leak a stale response to another job.
@@ -143,18 +140,43 @@ impl Worker {
 
     fn call(&mut self, stop: &Stop, req: Value) -> Result<Value> {
         let pipe = self.process.0.stdin.as_mut().unwrap();
-        writeln!(pipe, "{req}")
-            .and_then(|_| pipe.flush())
-            .context("推理进程无法接收输入")?;
+        if writeln!(pipe, "{req}").and_then(|_| pipe.flush()).is_err() {
+            return Err(self.exited());
+        }
         loop {
             check(stop)?;
             match self.lines.recv_timeout(Duration::from_millis(75)) {
                 Ok(line) => return serde_json::from_str(&line).context("推理回包无效"),
                 Err(mpsc::RecvTimeoutError::Timeout) => (),
-                Err(_) => bail!("推理进程已退出，请检查可用内存和推理组件"),
+                Err(_) => return Err(self.exited()),
             }
         }
     }
+
+    /// The pipes close slightly before the exit code becomes available.
+    fn exited(&mut self) -> anyhow::Error {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            match self.process.0.try_wait() {
+                Ok(Some(status)) => return anyhow!("{}", describe_exit(status.code())),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                _ => return anyhow!("推理进程没有响应，请重试"),
+            }
+        }
+    }
+}
+
+fn describe_exit(code: Option<i32>) -> String {
+    let code = code.unwrap_or(-1) as u32;
+    let hint = match code {
+        0xC000_0135 | 0xC000_0139 => {
+            "缺少运行库，请安装或修复 Microsoft Visual C++ x64 运行库，再检查推理组件"
+        }
+        0xC000_0017 | 0xC000_012D => "系统内存不足，请关闭其他程序或增大虚拟内存",
+        0xC000_0005 | 0xC000_0409 => "进程崩溃，请更新显卡驱动，或把运行设备改为 CPU 后重试",
+        _ => "请检查可用内存和推理组件",
+    };
+    format!("推理进程已退出，代码 0x{code:08X}。{hint}")
 }
 
 #[cfg(test)]
@@ -176,6 +198,31 @@ mod tests {
             std::fs::write(exe.with_file_name(file), [])?;
         }
         ensure_ready(root)
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn crash_reports_the_exit_code() -> Result<()> {
+        let mut process = Process(
+            cmd("cmd.exe")
+                .args(["/c", "exit -1073741515"])
+                .stdin(Stdio::piped())
+                .spawn()?,
+        );
+        while process.0.try_wait()?.is_none() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (_, lines) = mpsc::channel();
+        let mut worker = Worker {
+            root: PathBuf::new(),
+            process,
+            lines,
+            last: Instant::now(),
+        };
+        let err = worker.call(&stop_flag(), json!({})).unwrap_err();
+        assert!(err.to_string().contains("0xC0000135"));
+        assert!(err.to_string().contains("Visual C++"));
+        Ok(())
     }
 
     #[test]

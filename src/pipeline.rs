@@ -62,15 +62,12 @@ impl Runner {
     }
 }
 const BATCH: usize = 4;
+const VAD_BLOCK: f64 = 300.;
+type Group = Vec<(usize, Record)>;
 #[derive(serde::Deserialize)]
 struct Speech {
     text: String,
     language: String,
-}
-#[derive(serde::Deserialize)]
-struct SpeechBatch {
-    rows: Vec<Speech>,
-    aligned: Option<Vec<Vec<Word>>>,
 }
 
 fn validate_alignment(r: &Record, words: &[Word], options: &Value) -> Result<()> {
@@ -83,6 +80,25 @@ fn validate_alignment(r: &Record, words: &[Word], options: &Value) -> Result<()>
         options,
     )?;
     Ok(())
+}
+
+/// Next full batch of recognized rows without timestamps, in index order.
+/// Stop at the first unrecognized row so that batches match `align_missing`,
+/// because padding within a batch can shift timestamps.
+fn next_group(s: &State, from: &mut usize) -> Option<Group> {
+    let mut group = Vec::with_capacity(BATCH);
+    for i in *from..s.records.len() {
+        let r = s.records[i].as_ref()?;
+        if !spoken(&r.text) || s.alignments[i].is_some() {
+            continue;
+        }
+        group.push((i, r.clone()));
+        if group.len() == BATCH {
+            *from = i + 1;
+            return Some(group);
+        }
+    }
+    None
 }
 
 pub fn track(p: &Doc) -> usize {
@@ -185,6 +201,7 @@ impl Journal {
                 match row.get::<_, String>(0)?.as_str() {
                     "rec" => s.records[i] = Some(serde_json::from_str(&data)?),
                     "align" => s.alignments[i] = Some(serde_json::from_str(&data)?),
+                    "estimate" if !s.estimated.contains(&i) => s.estimated.push(i),
                     _ => {}
                 }
             }
@@ -247,21 +264,31 @@ impl Runner {
         let mut spans: Vec<(f64, f64)> = Vec::new();
         let mut base = 0.;
         while base < duration {
-            let end = (base + 300_f64).min(duration);
-            let result: Vec<(f64, f64)> = serde_json::from_value(self.infer(
+            // The worker scans up to four blocks at once.
+            let blocks: Vec<_> = (0..4)
+                .map(|i| base + VAD_BLOCK * i as f64)
+                .take_while(|&start| start < duration)
+                .map(|start| (start, (start + VAD_BLOCK).min(duration)))
+                .collect();
+            let result: Vec<Vec<(f64, f64)>> = serde_json::from_value(self.infer(
                 "vad",
                 p,
-                json!({"wav":wav,"start":base,"end":end}),
+                json!({"wav":wav,"ranges":blocks}),
             )?)?;
-            for (a, b) in result {
-                let (a, b) = (a + base, (b + base).min(duration));
-                if let Some(prev) = spans.last_mut() {
-                    if a - prev.1 < 0.7 && b - prev.0 <= 24. {
-                        prev.1 = b;
-                        continue;
+            ensure!(result.len() == blocks.len(), "人声检测结果不完整");
+            let mut end = base;
+            for ((start, stop), found) in blocks.into_iter().zip(result) {
+                for (a, b) in found {
+                    let (a, b) = (a + start, (b + start).min(duration));
+                    if let Some(prev) = spans.last_mut() {
+                        if a - prev.1 < 0.7 && b - prev.0 <= 24. {
+                            prev.1 = b;
+                            continue;
+                        }
                     }
+                    spans.push((a, b));
                 }
-                spans.push((a, b));
+                end = stop;
             }
             base = end;
             self.say(
@@ -291,9 +318,9 @@ impl Runner {
             return Ok(());
         }
         let mut done = s.spans.len() - missing.len();
-        let spans = &s.spans;
+        let spans = &s.spans.clone();
         let mut failed = Vec::new();
-        let mut put = |i: usize, data: (String, String)| -> Result<()> {
+        let mut put = |s: &mut State, i: usize, data: (String, String)| -> Result<()> {
             let (start, end) = spans[i];
             let r = Record {
                 start,
@@ -313,109 +340,132 @@ impl Runner {
         if text(&p.options, "recognition_backend") == "online" && !local_fallback {
             let api = self.speech()?;
             let mut last = String::new();
-            for attempt in 0..2 {
-                let work = if attempt == 0 {
-                    missing.clone()
-                } else {
-                    std::mem::take(&mut failed)
+            // Align finished rows while waiting for the network. This thread
+            // stays the only writer, so a paid transcript is stored before
+            // it is queued. Whatever is left over goes to align_missing.
+            thread::scope(|scope| -> Result<()> {
+                let (groups, queue) = mpsc::channel::<Group>();
+                let (sender, aligned) = mpsc::channel();
+                let finish = stop_flag();
+                let halt = finish.clone();
+                scope.spawn(move || self.align_ahead(p, wav, &halt, queue, sender));
+                let store = |s: &mut State, (i, words): (usize, Vec<Word>)| -> Result<()> {
+                    db.put("align", i, &words)?;
+                    s.alignments[i] = Some(words);
+                    Ok(())
                 };
-                if work.is_empty() {
-                    break;
-                }
-                parallel(
-                    &work,
-                    api.parallel,
-                    &self.stop,
-                    |i| api.speech(wav, spans[i].0, spans[i].1, &p.options, &self.stop),
-                    |i, res| match res {
-                        Ok(data) => put(i, data),
-                        Err(e) if e.is::<Global>() => Err(e),
-                        Err(e) => {
-                            failed.push(i);
-                            last = e.to_string();
-                            Ok(())
+                let mut queued = 0;
+                let mut run = || -> Result<()> {
+                    for attempt in 0..2 {
+                        let work = if attempt == 0 {
+                            missing.clone()
+                        } else {
+                            std::mem::take(&mut failed)
+                        };
+                        if work.is_empty() {
+                            break;
                         }
-                    },
-                )?;
-            }
+                        parallel(
+                            &work,
+                            api.parallel,
+                            &self.stop,
+                            |i| api.speech(wav, spans[i].0, spans[i].1, &p.options, &self.stop),
+                            |i, res| match res {
+                                Ok(data) => {
+                                    put(s, i, data)?;
+                                    while let Some(group) = next_group(s, &mut queued) {
+                                        let _ = groups.send(group);
+                                    }
+                                    aligned.try_iter().try_for_each(|row| store(s, row))
+                                }
+                                Err(e) if e.is::<Global>() => Err(e),
+                                Err(e) => {
+                                    failed.push(i);
+                                    last = e.to_string();
+                                    Ok(())
+                                }
+                            },
+                        )?;
+                    }
+                    Ok(())
+                };
+                let result = run();
+                // Wait only for the batch in progress and keep its result.
+                finish.store(true, Ordering::Relaxed);
+                drop(groups);
+                aligned.iter().try_for_each(|row| store(s, row))?;
+                result
+            })?;
             ensure!(
                 failed.is_empty(),
                 "{} 个片段待重试，其他片段已保存。可继续处理或在本机补识别。{last}",
                 failed.len()
             );
         } else {
-            let mut previous: Vec<(usize, Record)> = vec![];
-            let ranges = |ids: &[usize]| ids.iter().map(|&i| spans[i]).collect::<Vec<_>>();
-            let mut groups = missing.chunks(BATCH).peekable();
-            while let Some(ids) = groups.next() {
-                let next = groups.peek().map(|g| ranges(g)).unwrap_or_default();
-                let pending: Vec<_> = previous.iter().map(|(_, r)| r).collect();
-                let batch = self.transcribe(p, wav, &ranges(ids), &next, &pending)?;
-                let mut current = Vec::new();
-                for (&i, row) in ids.iter().zip(batch.rows) {
-                    let (start, end) = spans[i];
-                    if !row.text.trim().is_empty() && s.alignments[i].is_none() {
-                        current.push((
-                            i,
-                            Record {
-                                start,
-                                end,
-                                text: row.text.clone(),
-                                language: row.language.clone(),
-                            },
-                        ));
-                    }
-                    put(i, (row.text, row.language))?;
+            for ids in missing.chunks(BATCH) {
+                let ranges: Vec<_> = ids.iter().map(|&i| spans[i]).collect();
+                for (&i, row) in ids.iter().zip(self.transcribe(p, wav, &ranges)?) {
+                    put(s, i, (row.text, row.language))?;
                 }
-                // A speculative alignment is optional. A low-memory worker can defer
-                // the whole group, and failed validation only retries the affected row.
-                if let Some(aligned) = batch.aligned.filter(|a| a.len() == previous.len()) {
-                    for ((i, r), words) in previous.iter().zip(aligned) {
-                        if validate_alignment(r, &words, &p.options).is_ok() {
-                            db.put("align", *i, &words)?;
-                            s.alignments[*i] = Some(words);
-                        }
-                    }
-                }
-                previous = current;
             }
         }
         Ok(())
     }
 
-    fn transcribe(
-        &self,
-        p: &Doc,
-        wav: &Path,
-        rows: &[(f64, f64)],
-        next: &[(f64, f64)],
-        previous: &[&Record],
-    ) -> Result<SpeechBatch> {
+    fn transcribe(&self, p: &Doc, wav: &Path, rows: &[(f64, f64)]) -> Result<Vec<Speech>> {
         let data = self.infer(
             "asr",
             p,
-            json!({"wav":wav,"rows":rows,"next":next,"previous":previous,
+            json!({"wav":wav,"rows":rows,
             "language":p.options["language"],"context":text(&p.options,"context")}),
         )?;
-        let result: SpeechBatch = serde_json::from_value(data)?;
-        ensure!(result.rows.len() == rows.len(), "识别返回的片段数量不完整");
+        let result: Vec<Speech> = serde_json::from_value(data)?;
+        ensure!(result.len() == rows.len(), "识别返回的片段数量不完整");
         Ok(result)
+    }
+
+    fn align(&self, p: &Doc, wav: &Path, rows: &[&Record]) -> Result<Vec<Vec<Word>>> {
+        let data = self.infer("align", p, json!({"wav":wav,"rows":rows}))?;
+        let words: Vec<Vec<Word>> = serde_json::from_value(data)?;
+        ensure!(words.len() == rows.len(), "对齐返回的片段数量不完整");
+        Ok(words)
+    }
+
+    /// Best effort. Errors and invalid rows are retried and reported by `align_missing`.
+    fn align_ahead(
+        &self,
+        p: &Doc,
+        wav: &Path,
+        finish: &Stop,
+        queue: mpsc::Receiver<Group>,
+        done: mpsc::Sender<(usize, Vec<Word>)>,
+    ) {
+        for group in queue {
+            if check(finish).is_err() {
+                return;
+            }
+            let rows: Vec<_> = group.iter().map(|(_, r)| r).collect();
+            let Ok(result) = self.align(p, wav, &rows) else {
+                return;
+            };
+            for ((i, r), words) in group.iter().zip(result) {
+                if validate_alignment(r, &words, &p.options).is_ok()
+                    && done.send((*i, words)).is_err()
+                {
+                    return;
+                }
+            }
+        }
     }
 
     fn align_missing(&self, p: &Doc, s: &mut State, db: &Journal, wav: &Path) -> Result<()> {
         let mut missing = vec![];
         for (i, record) in s.records.iter().enumerate() {
             let r = record.as_ref().context("识别不完整")?;
-            if !r.text.trim().is_empty() && s.alignments[i].is_none() {
+            if spoken(&r.text) && s.alignments[i].is_none() {
                 missing.push((i, r));
             }
         }
-        let align = |rows: &[&Record]| -> Result<Vec<Vec<Word>>> {
-            let data = self.infer("align", p, json!({"wav":wav,"rows":rows}))?;
-            let words: Vec<Vec<Word>> = serde_json::from_value(data)?;
-            ensure!(words.len() == rows.len(), "对齐返回的片段数量不完整");
-            Ok(words)
-        };
         let mut last_preview = None;
         for group in missing.chunks(BATCH) {
             let rows = group.iter().map(|(_, r)| *r).collect::<Vec<_>>();
@@ -424,7 +474,7 @@ impl Runner {
                 0.6 + 0.2 * n as f32 / s.records.len() as f32,
                 format!("对齐时间轴  {n} / {}", s.records.len()),
             );
-            let mut results = match align(&rows) {
+            let mut results = match self.align(p, wav, &rows) {
                 Ok(words) => words.into_iter(),
                 Err(_) if rows.len() > 1 => {
                     check(&self.stop)?;
@@ -438,15 +488,25 @@ impl Runner {
                         .with_context(|| format!("第 {} 段对齐无效", i + 1))
                 };
                 let words = match results.next() {
-                    Some(words) if rows.len() == 1 => {
-                        valid(&words)?;
-                        words
-                    }
                     Some(words) if valid(&words).is_ok() => words,
-                    _ => {
-                        let words = align(&[r])?.remove(0);
-                        valid(&words)?;
-                        words
+                    result => {
+                        let retry = match result {
+                            Some(words) if rows.len() == 1 => words,
+                            _ => self.align(p, wav, &[r])?.remove(0),
+                        };
+                        if valid(&retry).is_ok() {
+                            retry
+                        } else {
+                            // One unusable result must not block the rest. The
+                            // cues are marked so that their times get checked.
+                            let words = estimate(r);
+                            valid(&words)?;
+                            db.put("estimate", i, &true)?;
+                            if !s.estimated.contains(&i) {
+                                s.estimated.push(i);
+                            }
+                            words
+                        }
                     }
                 };
                 db.put("align", i, &words)?;
@@ -459,7 +519,7 @@ impl Runner {
                         .iter()
                         .zip(&s.alignments)
                         .take_while(|(r, a)| {
-                            a.is_some() || r.as_ref().is_some_and(|r| r.text.is_empty())
+                            a.is_some() || r.as_ref().is_some_and(|r| !spoken(&r.text))
                         })
                         .count();
                     let partial = State {
@@ -530,7 +590,7 @@ impl Runner {
             || s.alignments
                 .iter()
                 .zip(&s.records)
-                .any(|(a, r)| a.is_none() && r.as_ref().is_some_and(|x| !x.text.trim().is_empty()));
+                .any(|(a, r)| a.is_none() && r.as_ref().is_some_and(|x| spoken(&x.text)));
         if needs_model {
             crate::inference::ensure_ready(&self.root)?;
             ensure!(
@@ -642,7 +702,7 @@ impl Runner {
                     })
                     .collect::<Result<Vec<_>>>()?
             } else {
-                self.transcribe(p, &wav, &rows, &[], &[])?.rows
+                self.transcribe(p, &wav, &rows)?
             };
             for (&i, row) in group.iter().zip(speech) {
                 let c = &mut result[i];
@@ -804,6 +864,32 @@ impl Runner {
         }
         Ok(())
     }
+}
+
+#[test]
+fn early_alignment_keeps_batch_boundaries() {
+    let row = |text: &str| {
+        Some(Record {
+            text: text.into(),
+            ..Default::default()
+        })
+    };
+    let mut s = State {
+        records: vec![row("a"); 11],
+        alignments: vec![None; 11],
+        ..Default::default()
+    };
+    s.records[2] = row(" ");
+    s.records[6] = None;
+    let ids = |g: Option<Group>| g.map(|g| g.iter().map(|(i, _)| *i).collect::<Vec<_>>());
+    let mut from = 0;
+    assert_eq!(ids(next_group(&s, &mut from)), Some(vec![0, 1, 3, 4]));
+    // Later rows wait for the gap, so a retry cannot change the grouping.
+    assert_eq!(ids(next_group(&s, &mut from)), None);
+    s.records[6] = row("a");
+    assert_eq!(ids(next_group(&s, &mut from)), Some(vec![5, 6, 7, 8]));
+    // A partial batch is left to align_missing.
+    assert_eq!(ids(next_group(&s, &mut from)), None);
 }
 
 #[test]

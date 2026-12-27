@@ -32,6 +32,13 @@ pub struct State {
     pub alignments: Vec<Option<Vec<Word>>>,
     pub recognition_complete: bool,
     pub aligned_complete: bool,
+    /// Segments whose timestamps were derived from text length.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub estimated: Vec<usize>,
+}
+/// Punctuation and symbols alone cannot be aligned and do not form a subtitle.
+pub fn spoken(s: &str) -> bool {
+    s.chars().any(char::is_alphanumeric)
 }
 pub fn guess(s: &str) -> &'static str {
     if s.chars().any(|c| ('ぁ'..='ヿ').contains(&c)) {
@@ -45,7 +52,12 @@ pub fn guess(s: &str) -> &'static str {
 fn normalized(s: &str) -> (Vec<char>, Vec<usize>) {
     let mut chars = Vec::new();
     let mut ends = Vec::new();
-    for (offset, c) in s.char_indices() {
+    // Alignment units only keep letters and digits. Filter before NFKC, which
+    // would otherwise turn symbols such as ℃ or ™ into unmatched letters.
+    for (offset, c) in s
+        .char_indices()
+        .filter(|(_, c)| c.is_alphanumeric() || *c == '\'')
+    {
         for v in std::iter::once(c)
             .nfkc()
             .filter(|x| x.is_alphanumeric() || *x == '\'')
@@ -439,13 +451,13 @@ pub fn segment(state: &State, options: &Value) -> Result<Vec<Cue>> {
             || lang != r.language
             || r.start - end >= 2.
             || ending(&s, lang == "English")
-            || r.text.trim().is_empty()
+            || !spoken(&r.text)
         {
             flush(&mut out, &s, &w, lang, fixed)?;
             s.clear();
             w.clear();
         }
-        if r.text.trim().is_empty() {
+        if !spoken(&r.text) {
             continue;
         }
         let a = a
@@ -469,7 +481,47 @@ pub fn segment(state: &State, options: &Value) -> Result<Vec<Cue>> {
     flush(&mut out, &s, &w, lang, fixed)?;
     ensure!(!out.is_empty(), "未识别出有效文字");
     validate(&out)?;
+    for r in state
+        .estimated
+        .iter()
+        .filter_map(|&i| state.records.get(i)?.as_ref())
+    {
+        for c in &mut out {
+            c.estimated |= c.start < r.end && c.end > r.start;
+        }
+    }
     Ok(out)
+}
+/// Spread a segment over its duration by text width when alignment is unusable.
+pub fn estimate(r: &Record) -> Vec<Word> {
+    let mut units: Vec<String> = Vec::new();
+    for part in r.text.split_whitespace() {
+        let mut word = String::new();
+        for c in part.chars().filter(|c| c.is_alphanumeric() || *c == '\'') {
+            if UnicodeWidthStr::width(c.encode_utf8(&mut [0; 4]) as &str) > 1 {
+                units.extend((!word.is_empty()).then(|| std::mem::take(&mut word)));
+                units.push(c.into());
+            } else {
+                word.push(c);
+            }
+        }
+        units.extend((!word.is_empty()).then_some(word));
+    }
+    let width = |s: &str| UnicodeWidthStr::width(s).max(1) as f64;
+    let scale = (r.end - r.start) / units.iter().map(|s| width(s)).sum::<f64>().max(1.);
+    let mut at = 0.;
+    units
+        .into_iter()
+        .map(|text| {
+            let start_time = at;
+            at += width(&text) * scale;
+            Word {
+                text,
+                start_time,
+                end_time: at,
+            }
+        })
+        .collect()
 }
 pub fn preserve(old: &[Cue], mut new: Vec<Cue>) -> Result<Vec<Cue>> {
     let canonical = |v: &[Cue]| {
@@ -549,4 +601,72 @@ pub fn replacements(
     }
     validate(&result)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn state(text: &str, language: &str, words: Vec<Word>) -> State {
+        State {
+            records: vec![Some(Record {
+                start: 2.,
+                end: 6.,
+                text: text.into(),
+                language: language.into(),
+            })],
+            alignments: vec![Some(words)],
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn symbols_do_not_break_segments() -> Result<()> {
+        let options = serde_json::json!({});
+        for (language, text, kept) in [
+            ("Chinese", "今天气温25℃。", "今天气温25"),
+            ("Chinese", "这套房子一百二十㎡。", "这套房子一百二十"),
+            ("English", "It runs on GeForce™.", "It runs on GeForce"),
+        ] {
+            // Units as produced by the worker, which drops symbols.
+            let words = estimate(&Record {
+                start: 2.,
+                end: 6.,
+                text: kept.into(),
+                language: language.into(),
+            });
+            let cues = segment(&state(text, language, words), &options)?;
+            assert_eq!(
+                cues.iter().map(|c| c.text.as_str()).collect::<String>(),
+                text
+            );
+        }
+        // Symbols alone are skipped instead of failing the whole project.
+        let mut s = state("你好", "Chinese", vec![]);
+        s.alignments[0] = Some(estimate(s.records[0].as_ref().unwrap()));
+        for text in ["。", "♪～", "..."] {
+            s.records.push(Some(Record {
+                start: 7.,
+                end: 8.,
+                text: text.into(),
+                language: "Chinese".into(),
+            }));
+            s.alignments.push(None);
+        }
+        assert_eq!(segment(&s, &options)?.len(), 1);
+        Ok(())
+    }
+    #[test]
+    fn estimated_times_cover_the_segment_and_are_marked() -> Result<()> {
+        let text = "We met 小明 at 3:30, 對吧？";
+        let mut s = state(text, "Chinese", vec![]);
+        let words = estimate(s.records[0].as_ref().unwrap());
+        assert_eq!(words[0].start_time, 0.);
+        assert!((words.last().unwrap().end_time - 4.).abs() < 1e-9);
+        s.alignments[0] = Some(words);
+        assert!(!segment(&s, &Value::Null)?[0].estimated);
+        s.estimated = vec![0];
+        let cues = segment(&s, &Value::Null)?;
+        assert!(cues.iter().all(|c| c.estimated));
+        assert!(cues[0].issues(None).contains(&"时间待核对"));
+        Ok(())
+    }
 }

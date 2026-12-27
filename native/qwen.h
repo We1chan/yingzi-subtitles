@@ -285,6 +285,11 @@ class Qwen {
 
 public:
     string status() const { return graph_status; }
+    void release_graph() {
+#ifdef YINGZI_CUDA
+        replay.reset();
+#endif
+    }
     Qwen(const fs::path &dir, bool alignment, bool gpu)
         : device(gpu ? at::kCUDA : at::kCPU), dtype(gpu ? at::kBFloat16 : at::kFloat),
           align(alignment) {
@@ -361,6 +366,10 @@ public:
                 auto result = fast_decode(x, pos, mask, pad);
                 if (result)
                     return *result;
+            } catch (const c10::OutOfMemoryError &) {
+                // A smaller batch may still use a graph. Let the session decide.
+                replay.reset();
+                throw;
             } catch (const exception &e) {
                 graph_status = string("fallback: ") + e.what();
                 graph_failed = true;
@@ -444,6 +453,11 @@ public:
         }
         auto &model = align ? aligner : asr;
         auto &other = align ? asr : aligner;
+        auto lengths = req.at("lengths").get<vector<int64_t>>();
+        const int64_t rows = lengths.size();
+        // Four long rows only pay off on a GPU.
+        if (!gpu && rows > 2 && *max_element(lengths.begin(), lengths.end()) > 16 * 16000)
+            return {{"retry", 2}};
         if (!model && other && (!gpu || gpu_budget() < (align ? 2100 : 4650))) {
             other.reset();
             if (gpu)
@@ -457,6 +471,14 @@ public:
         } catch (const c10::OutOfMemoryError &) {
             if (!gpu || req.at("device") != "auto")
                 throw;
+            // Shrinking the batch is far cheaper than moving the model to the CPU.
+            if (model && (other || rows > 1)) {
+                auto next = other ? rows : rows / 2;
+                other.reset();
+                model->release_graph();
+                release_cache();
+                return {{"retry", next}, {"oom", true}};
+            }
             asr.reset();
             aligner.reset();
             release_cache();

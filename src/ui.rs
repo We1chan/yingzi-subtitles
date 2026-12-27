@@ -435,7 +435,8 @@ impl Studio {
                             if a.progress > 0.03 {
                                 format!(
                                     "{t:.0}s  ·  预计剩余 {:.0}s",
-                                    t * (1. - a.progress) / a.progress
+                                    a.stage.elapsed().as_secs_f32() * (1. - a.progress)
+                                        / a.progress
                                 )
                             } else {
                                 format!("{t:.0}s")
@@ -1102,6 +1103,7 @@ impl Studio {
                             cues[self.row].end = v;
                         }
                         cues[self.row].reviewed = false;
+                        cues[self.row].estimated = false;
                         self.attempt(|s| s.apply(cues));
                     }
                 }

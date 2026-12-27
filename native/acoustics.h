@@ -16,15 +16,16 @@ class AcousticModels {
     template <class T> Ort::Value input(T *p, size_t n, vector<int64_t> shape) {
         return Ort::Value::CreateTensor<T>(memory, p, n, shape.data(), shape.size());
     }
-    json predict(Tensor audio) {
+    // ONNX Runtime sessions accept concurrent Run calls. All other state is local.
+    vector<float> predict(const float *samples, int64_t total) {
         vector<float> state(256), chunk(576), probabilities;
         int64_t rate = 16000;
         const char *in[] = {"input", "state", "sr"}, *out[] = {"output", "stateN"};
         Ort::Value args[] = {input(chunk.data(), 576, {1, 576}), input(state.data(), 256, {2, 1, 128}),
                              input(&rate, 1, {})};
-        for (int64_t offset = 0; offset < audio.numel(); offset += 512) {
-            auto used = min<int64_t>(512, audio.numel() - offset);
-            copy_n(audio.data_ptr<float>() + offset, used, chunk.begin() + 64);
+        for (int64_t offset = 0; offset < total; offset += 512) {
+            auto used = min<int64_t>(512, total - offset);
+            copy_n(samples + offset, used, chunk.begin() + 64);
             fill(chunk.begin() + 64 + used, chunk.end(), 0.f);
             auto values = vad.Run(Ort::RunOptions{nullptr}, in, args, 3, out, 2);
             require(values[0].GetTensorTypeAndShapeInfo().GetElementCount() == 1 &&
@@ -80,7 +81,17 @@ public:
                 vad = load(L"runtime-native/inference/silero_vad.onnx", 1);
             if (kind == "warm")
                 return true;
-            return predict(audio);
+            // Each range starts from a fresh recurrent state, as in a separate request.
+            vector<future<vector<float>>> jobs;
+            auto samples = audio.data_ptr<float>();
+            for (auto n : req.at("lengths").get<vector<int64_t>>()) {
+                jobs.push_back(async(launch::async, [=] { return predict(samples, n); }));
+                samples += n;
+            }
+            json result = json::array();
+            for (auto &job : jobs)
+                result.push_back(job.get());
+            return result;
         }
         if (!speaker && fs::exists(L"models/speaker.onnx"))
             speaker = load(L"models/speaker.onnx", 3);
