@@ -446,6 +446,10 @@ impl Api {
             let url = endpoint(&format!("http://127.0.0.1:{port}/v1"), LLM)?;
             let mut p = Process(
                 server()
+                    // A local model server must never read or write the MCP pipes.
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
                     .arg("-m")
                     .arg(model)
                     .args([

@@ -19,6 +19,7 @@
 
 ## 安装与开发
 
+- [用 MCP 调用本机转写、字幕校对和导出](docs/mcp.md) · 独立服务 `yingzi-mcp.exe`，默认优先使用可用的 GPU。
 - [安装、模型管理、快捷键和源码构建](RUST.md)
 - [功能迁移和兼容性验证](VALIDATION.md)
 - [本机推理性能与复现方法](docs/inference-performance.md)

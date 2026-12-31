@@ -18,6 +18,7 @@ cleanup-selected-components.ps1
 /dist/
 /runtime-native/
 /yingzi.exe
+/yingzi-mcp.exe
 
 # Local sample videos
 /*.mp4

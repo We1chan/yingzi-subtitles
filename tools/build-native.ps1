@@ -1,5 +1,6 @@
 param(
     [Alias('NativePackage')][switch]$Package,
+    [switch]$McpOnly,
     [ValidateSet('auto','cpu','cuda')][string]$Device = 'auto'
 )
 $ErrorActionPreference = 'Stop'
@@ -16,20 +17,28 @@ try {
     }
     $mingw = $env:MINGW_BIN
     if ($mingw -and !(Get-Command windres -ErrorAction SilentlyContinue) -and (Test-Path "$mingw\windres.exe")) { $env:PATH = "$mingw;$env:PATH" }
+    if ($McpOnly) {
+        if ($Package) { throw 'Use -McpOnly without -Package.' }
+        & cargo build --locked --release --bin yingzi-mcp
+        if ($LASTEXITCODE) { throw "Cargo failed ($LASTEXITCODE)" }
+        Copy-Item -LiteralPath 'target\release\yingzi-mcp.exe' -Destination 'yingzi-mcp.exe' -Force
+        return
+    }
     & cargo build --locked --release --bins
     if ($LASTEXITCODE) { throw "Cargo failed ($LASTEXITCODE)" }
     & "$PSScriptRoot\build-inference.ps1" -Device $Device
     Copy-Item -LiteralPath 'target\release\yingzi.exe' -Destination 'yingzi.exe' -Force
+    Copy-Item -LiteralPath 'target\release\yingzi-mcp.exe' -Destination 'yingzi-mcp.exe' -Force
     New-Item -ItemType Directory -Force -Path 'runtime' | Out-Null
     Copy-Item -LiteralPath 'docs\yingzi.ico' -Destination 'runtime\yingzi.ico' -Force
     if (!$Package) { return }
 
     # Only package named outputs. Never walk models, user settings, caches or projects.
     $files = @(
-        'yingzi.exe','runtime/yingzi.ico','runtime-native/ffmpeg.exe','runtime-native/FFmpeg-license.txt',
+        'yingzi.exe','yingzi-mcp.exe','runtime/yingzi.ico','runtime-native/ffmpeg.exe','runtime-native/FFmpeg-license.txt',
         'runtime-native/inference/build-device.txt','README.md','RUST.md','VALIDATION.md','setup.cmd','setup-inference.cmd',
         'tools/setup.ps1','tools/setup-inference.ps1','tools/install_plan.ps1','tools/native-shortcut.ps1',
-        'tools/register_project.ps1','docs/native-inference.md','docs/inference-performance.md',
+        'tools/register_project.ps1','docs/native-inference.md','docs/inference-performance.md','docs/mcp.md',
         'docs/native-measurements.json','docs/cuda-graph-measurements.json','docs/inference-measurements.json',
         'docs/rust-workbench.png','docs/rust-generation.png','docs/rust-projects.png','docs/rust-export.png'
     )

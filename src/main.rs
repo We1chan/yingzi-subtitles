@@ -1,24 +1,16 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
-mod api;
-mod assets;
 mod demo;
-mod doc;
-mod formats;
-mod inference;
-mod maintenance;
-mod media;
 mod panels;
-mod pipeline;
 mod strip;
 mod studio;
 #[cfg(test)]
 mod tests;
-mod timeline;
 mod ui;
 use anyhow::Result;
 use eframe::egui::{self, *};
 use std::{fs, path::PathBuf};
 use studio::Studio;
+use yingzi::{api, assets, doc, formats, inference, maintenance, media, pipeline, root, timeline};
 
 fn fonts(ctx: &Context) {
     ctx.set_theme(Theme::Light);
@@ -84,14 +76,6 @@ fn fonts(ctx: &Context) {
     }
     ctx.set_style(style);
 }
-fn root() -> Result<PathBuf> {
-    let exe = std::env::current_exe()?;
-    let parent = exe.parent().unwrap();
-    if parent.parent().is_some_and(|d| d.ends_with("target")) {
-        return Ok(parent.parent().unwrap().parent().unwrap().into());
-    }
-    Ok(parent.into())
-}
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let mut root = root()?;
@@ -103,20 +87,12 @@ fn run() -> Result<()> {
         root = tmp.path().to_path_buf();
         temp = Some(tmp);
     }
-    fs::create_dir_all(root.join("projects"))?;
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(root.join("projects/.rust.lock"))?;
+    let lock = yingzi::desktop_lock(&root)?;
     let inbox = root.join("projects/.open");
     fs::create_dir_all(&inbox)?;
-    if let Err(e) = fs2::FileExt::try_lock_exclusive(&lock) {
+    if lock.is_none() {
         if maintenance::is_command(&args) {
             anyhow::bail!("请先关闭映字再运行工程维护命令");
-        }
-        if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() {
-            return Err(e.into());
         }
         let paths = args
             .iter()

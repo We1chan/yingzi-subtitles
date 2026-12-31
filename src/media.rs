@@ -374,6 +374,20 @@ pub fn encode(
     stop: &Stop,
     report: &dyn Fn(f32, String),
 ) -> Result<Option<String>> {
+    // Desktop quick trims retain their CPU preset. MCP selects the device per request.
+    let prefer_gpu = !e.clip && text(&doc.options["video_export"], "encoder") != "cpu";
+    encode_with_gpu_preference(root, doc, src, e, prefer_gpu, stop, report)
+}
+
+pub fn encode_with_gpu_preference(
+    root: &Path,
+    doc: &Doc,
+    src: &Path,
+    e: &Export,
+    prefer_gpu: bool,
+    stop: &Stop,
+    report: &dyn Fn(f32, String),
+) -> Result<Option<String>> {
     let target = &e.target;
     let suffix = ext(target);
     let video = suffix == "mp4";
@@ -405,7 +419,7 @@ pub fn encode(
     fs::create_dir_all(dir)?;
     let work = tempfile::tempdir_in(dir)?;
     // Accurate cuts require re-encoding the chosen audio track even for AAC.
-    let slice = serde_json::json!({"audio_track":e.track,"audio_mode":"aac","audio_bitrate":192,"rate_mode":"quality","preset":"fast","crf":18,"encoder":"cpu"});
+    let slice = serde_json::json!({"audio_track":e.track,"audio_mode":"aac","audio_bitrate":192,"rate_mode":"quality","preset":"fast","crf":18});
     let opts = if e.clip {
         &slice
     } else {
@@ -420,7 +434,6 @@ pub fn encode(
         fs::write(work.path().join("caption.ass"), ass)?;
     }
     let temp = work.path().join(format!("output.{suffix}"));
-    let hw = text(opts, "encoder") != "cpu";
     let encode_once = |gpu: bool, label: &str| -> Result<()> {
         report(0., label.into());
         let mut c = ff(root);
@@ -556,7 +569,7 @@ pub fn encode(
         })
     };
     let mut note = None;
-    if video && hw {
+    if video && prefer_gpu {
         if let Err(err) = encode_once(true, "正在用显卡编码") {
             check(stop)?;
             // The CPU encoder writes to the same disk and cannot help here.
