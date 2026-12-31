@@ -7,6 +7,8 @@ use std::{collections::HashMap, sync::LazyLock};
 use unicode_normalization::UnicodeNormalization;
 use unicode_width::UnicodeWidthStr;
 
+mod chinese;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Record {
     pub start: f64,
@@ -175,6 +177,9 @@ fn breaks(text: &str, words: &[(usize, f64, f64)], lang: &str, fixed: Option<usi
             blocked[j + 1] = true;
         }
     }
+    if lang == "Chinese" {
+        return chinese::breaks(text, words, &blocked);
+    }
     let mut result = vec![];
     let mut first = 0;
     let mut penalties = vec![0.; n + 1];
@@ -204,8 +209,6 @@ fn breaks(text: &str, words: &[(usize, f64, f64)], lang: &str, fixed: Option<usi
         let weak = |w: &str| {
             "a an the this that these those my your his her its our their to of in on at by for from with into over under not very more most and or if because although would could should must can will shall is are was were be been being have has had do does did each every any some all both either neither many much few several multiple i you he she it we they".split_whitespace().any(|s|s==w)
         };
-        let zh = lang == "Chinese"
-            && stripped.ends_with(|c: char| "的地得把被将在向对从为给让不很更最这那每".contains(c));
         let jp = lang == "Japanese";
         let suffix = jp
             && [
@@ -236,8 +239,7 @@ fn breaks(text: &str, words: &[(usize, f64, f64)], lang: &str, fixed: Option<usi
             ]
             .contains(&next);
         let particle = jp && ["は", "が", "を", "に", "へ", "の", "と"].contains(&token);
-        let dep = zh
-            || suffix
+        let dep = suffix
             || particle
             || en && weak(token.trim_end_matches(['.', ',', ';', ':', '!', '?']));
         let starters: &[&str] = match lang {
@@ -266,23 +268,6 @@ fn breaks(text: &str, words: &[(usize, f64, f64)], lang: &str, fixed: Option<usi
                 "ところが",
                 "そのため",
             ],
-            "Chinese" => &[
-                "但是",
-                "不过",
-                "然后",
-                "所以",
-                "因此",
-                "而且",
-                "另外",
-                "如果",
-                "因为",
-                "虽然",
-                "尽管",
-                "否则",
-                "接下来",
-                "与此同时",
-                "也就是说",
-            ],
             _ => &[],
         };
         let right = r.chars().take(32).collect::<String>().to_ascii_lowercase();
@@ -304,9 +289,6 @@ fn breaks(text: &str, words: &[(usize, f64, f64)], lang: &str, fixed: Option<usi
                     || ["dr", "mr", "mrs", "ms", "prof"].contains(&token.trim_end_matches('.')))
             {
                 cost += 12.;
-            }
-            if zh {
-                cost += 9.;
             }
             if suffix {
                 cost += 16.;
@@ -401,6 +383,13 @@ fn flush(
         cursor = start + token.len();
         let mut offset = pos[cursor - 1];
         for c in s[offset..].chars() {
+            if language == "Chinese"
+                && fixed.is_none()
+                && cursor < chars.len()
+                && "“‘（【《〈「『".contains(c)
+            {
+                break;
+            }
             if !normalized(&c.to_string()).0.is_empty() {
                 break;
             }
@@ -450,7 +439,7 @@ pub fn segment(state: &State, options: &Value) -> Result<Vec<Cue>> {
         if fixed.is_some()
             || lang != r.language
             || r.start - end >= 2.
-            || ending(&s, lang == "English")
+            || (ending(&s, lang == "English") && !(lang == "Chinese" && chinese::unfinished(&s)))
             || !spoken(&r.text)
         {
             flush(&mut out, &s, &w, lang, fixed)?;
@@ -488,6 +477,16 @@ pub fn segment(state: &State, options: &Value) -> Result<Vec<Cue>> {
     {
         for c in &mut out {
             c.estimated |= c.start < r.end && c.end > r.start;
+        }
+    }
+    if fixed.is_none() {
+        // Let short reactions linger in available silence, never into the next cue.
+        let mut next = ms(state.duration);
+        for cue in out.iter_mut().rev() {
+            if cue.language == "Chinese" && ms(cue.end) - ms(cue.start) < 720 {
+                cue.end = cue.end.max(sec((ms(cue.start) + 720).min(next)));
+            }
+            next = ms(cue.start);
         }
     }
     Ok(out)
@@ -606,6 +605,128 @@ pub fn replacements(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn chinese_state(parts: &[(&str, f64, f64)]) -> State {
+        let mut state = State::default();
+        for &(text, start, end) in parts {
+            let record = Record {
+                start,
+                end,
+                text: text.into(),
+                language: "Chinese".into(),
+            };
+            state.alignments.push(Some(estimate(&record)));
+            state.records.push(Some(record));
+            state.duration = end;
+        }
+        state
+    }
+
+    fn lines(cues: &[Cue]) -> Vec<&str> {
+        cues.iter().map(|c| c.text.as_str()).collect()
+    }
+
+    #[test]
+    fn chinese_follows_spoken_clauses_instead_of_waiting_for_the_full_stop() -> Result<()> {
+        let s = chinese_state(&[
+            ("嗯，我们冷静一下，", 0., 2.32),
+            ("慢慢来，", 2.48, 3.20),
+            ("先多看点其他的管人。", 3.28, 5.12),
+            ("你", 5.28, 5.44),
+            ("先摆清楚，先搞清楚一个事情啊。", 6.56, 9.12),
+        ]);
+        let cues = segment(&s, &Value::Null)?;
+        assert_eq!(
+            lines(&cues),
+            [
+                "嗯，我们冷静一下，",
+                "慢慢来，",
+                "先多看点其他的管人。",
+                "你先摆清楚，",
+                "先搞清楚一个事情啊。"
+            ]
+        );
+        assert_eq!(ms(cues[3].start), 5280);
+        Ok(())
+    }
+
+    #[test]
+    fn chinese_keeps_restarts_and_moves_the_connector_with_its_clause() -> Result<()> {
+        let s = chinese_state(&[
+            ("有没有那种，", 0., 0.64),
+            ("有没有那种，就是。", 1.12, 1.84),
+            ("人还能随着年龄的增长然后脑子慢慢变变变笨掉吗？", 2., 6.6),
+            ("感觉，感觉，感觉不是很灵活。", 7., 9.6),
+        ]);
+        assert_eq!(
+            lines(&segment(&s, &Value::Null)?),
+            [
+                "有没有那种，有没有那种，就是。",
+                "人还能随着年龄的增长",
+                "然后脑子慢慢变变变笨掉吗？",
+                "感觉，感觉，感觉不是很灵活。",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chinese_respects_words_numbers_quotes_and_original_text() -> Result<()> {
+        let source = "今天的讲座主题是自然语言处理和计算机科学的应用，接下来我们将展示Qwen3-ASR在2026年取得的进展。";
+        let s = chinese_state(&[(source, 0., 9.)]);
+        let cues = segment(&s, &Value::Null)?;
+        assert_eq!(lines(&cues).concat(), source);
+        assert!(cues.len() >= 3);
+        for word in ["自然语言", "计算机科学", "Qwen3-ASR", "2026年"] {
+            assert!(
+                cues.iter().any(|c| c.text.contains(word)),
+                "{word} in {:?}",
+                lines(&cues)
+            );
+        }
+        let s = chinese_state(&[("我们提前告诉过大家：“请带上自己的学生证。”", 0., 4.)]);
+        assert_eq!(
+            lines(&segment(&s, &Value::Null)?),
+            ["我们提前告诉过大家：", "“请带上自己的学生证。”"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chinese_short_reaction_uses_only_the_available_silence() -> Result<()> {
+        let mut s = chinese_state(&[
+            ("嗯。", 0., 0.16),
+            ("好。", 0.5, 0.7),
+            ("明白了。", 3., 3.2),
+        ]);
+        s.duration = 3.4;
+        let cues = segment(&s, &Value::Null)?;
+        assert_eq!(
+            cues.iter().map(|c| ms(c.end)).collect::<Vec<_>>(),
+            [500, 1220, 3400]
+        );
+        let fixed = serde_json::json!({"segmentation_mode":"fixed","max_chars":30});
+        let cues = segment(&s, &fixed)?;
+        assert_eq!(
+            cues.iter().map(|c| ms(c.end)).collect::<Vec<_>>(),
+            [160, 700, 3200]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chinese_merges_unfinished_modifiers_only_across_short_gaps() -> Result<()> {
+        for (pause, count) in [(1., 1), (2.5, 2)] {
+            let s = chinese_state(&[
+                ("其实大家都会很。", 0., 1.2),
+                ("紧张。", 1.2 + pause, 1.7 + pause),
+            ]);
+            let cues = segment(&s, &Value::Null)?;
+            assert_eq!(cues.len(), count);
+            assert_eq!(lines(&cues).concat(), "其实大家都会很。紧张。");
+        }
+        Ok(())
+    }
+
     fn state(text: &str, language: &str, words: Vec<Word>) -> State {
         State {
             records: vec![Some(Record {
